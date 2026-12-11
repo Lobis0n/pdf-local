@@ -6,7 +6,7 @@ Herramienta en **un único archivo HTML** que funciona **100 % sin conexión** e
 |---|---|
 | **OCR** | Convierte PDFs escaneados en PDFs con texto seleccionable y buscable (modelo de español). |
 | **Achicar para imprimir** | Reduce PDFs pesados convirtiendo cada página en una imagen optimizada, para que la impresora los procese más rápido. |
-| **PDF a Excel (.xlsx)** | Detecta tablas, renglones y columnas. Importes y fechas quedan como valores reales de Excel. |
+| **PDF a Excel (.xlsx)** | Reproduce las tablas con su formato: celdas combinadas, bordes, fondos, tipografía, colores, alineación, anchos y altos. Importes y fechas quedan como valores reales. |
 | **PDF a CSV** | Exporta las tablas a renglones con columnas separadas (`;`, `,` o tabulación). |
 
 ## Uso
@@ -37,6 +37,6 @@ El resultado es reproducible: con los mismos archivos genera exactamente el mism
 
 ## Librerías de terceros
 
-pdf.js 6.5.438 (Mozilla, Apache 2.0) · Tesseract.js 7.0.0 y tesseract.js-core 6.1.2 (Project Naptha, Apache 2.0) · modelo de español `spa` 4.0.0_best_int (Google tessdata, Apache 2.0) · pdf-lib 1.17.1 (Andrew Dillon, MIT) · SheetJS Community 0.18.5 (SheetJS LLC, Apache 2.0).
+pdf.js 6.5.438 (Mozilla, Apache 2.0) · Tesseract.js 7.0.0 y tesseract.js-core 6.1.2 (Project Naptha, Apache 2.0) · modelo de español `spa` 4.0.0_best_int (Google tessdata, Apache 2.0) · pdf-lib 1.17.1 (Andrew Dillon, MIT). El .xlsx se genera con código propio (sin SheetJS desde la versión 2).
 
 El detalle completo está en [docs/DOCUMENTACION.md](docs/DOCUMENTACION.md).

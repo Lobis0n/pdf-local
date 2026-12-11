@@ -1,6 +1,6 @@
 # Herramienta PDF local: documentación técnica
 
-**Archivo:** `Herramienta-PDF.html` (6,6 MB, un solo archivo)
+**Archivo:** `Herramienta-PDF.html` (6,5 MB, un solo archivo) · **Versión 2**
 **Fecha:** 11/12/2026
 **Navegador:** Firefox de los últimos años (necesita `DecompressionStream`, disponible desde Firefox 113)
 
@@ -14,7 +14,7 @@ La herramienta es **un único archivo HTML autocontenido**. Todo el código de t
 |---|---|
 | 1. OCR | Reconoce el texto de PDFs escaneados y lo agrega como capa invisible sobre la imagen original. |
 | 2. Achicar para imprimir | Convierte cada página en una imagen JPEG optimizada (100 a 300 ppp, en color o grises). Opcionalmente agrega OCR. |
-| 3. PDF a Excel | Detecta renglones y columnas a partir de la posición de cada palabra. Guarda importes y fechas como valores reales de Excel. |
+| 3. PDF a Excel | Reproduce cada tabla del PDF: mismas filas y columnas, celdas combinadas, bordes (grosor y color), colores de fondo, tipografía, tamaño, negrita/cursiva, color del texto, alineación, ancho de columnas y alto de filas. Importes y fechas quedan como valores reales de Excel. |
 | 4. PDF a CSV | Usa la misma detección de tablas. Separador `;` (o `,` o tabulación), en UTF-8 con BOM para que Excel lo abra bien. |
 
 ---
@@ -32,9 +32,10 @@ Todas son **de terceros y de código abierto**. Las descargué del registro ofic
 | **tesseract.js-core** | 6.1.2 | Project Naptha. Es el motor **Tesseract OCR**, creado por HP y desarrollado por **Google**, compilado a WebAssembly | Apache 2.0 | El motor de reconocimiento | `tesseract-core-simd-lstm.wasm.js` |
 | **Modelo de español** (`@tesseract.js-data/spa`) | 1.0.0 (modelo `4.0.0_best_int`) | Modelo entrenado por **Google** (proyecto tessdata) y empaquetado por Balearica / Project Naptha | Apache 2.0 (modelo), MIT (paquete) | Reconocer texto en español con la red LSTM más precisa disponible | `4.0.0_best_int/spa.traineddata.gz` |
 | **pdf-lib** | 1.17.1 | **Andrew Dillon** (Hopding) | MIT | Crear y modificar el PDF de salida (capa de texto e imágenes) | `dist/pdf-lib.min.js` |
-| **SheetJS Community Edition** (`xlsx`) | 0.18.5 | **SheetJS LLC** | Apache 2.0 | Generar el archivo .xlsx | `dist/xlsx.mini.min.js` |
 
-El resto del código (interfaz, detección de tablas, conversión de números y fechas, corrección de orientación, limpieza de manchas y armado del PDF) lo escribí yo para esta herramienta y está en el mismo HTML, sin ofuscar. El código fuente está en `src/template.html` y `build.py`.
+Desde la versión 2 **ya no se usa SheetJS**: el archivo .xlsx (con estilos, bordes y celdas combinadas) lo genera código propio incluido en el HTML, que comprime el archivo con `CompressionStream`, una función que ya trae Firefox. Así hay una librería de terceros menos.
+
+El resto del código (interfaz, detección de tablas por líneas y fondos, lectura de tipografías y colores, generador de Excel, conversión de números y fechas, corrección de orientación, limpieza de manchas y armado del PDF) lo escribí yo para esta herramienta y está en el mismo HTML, sin ofuscar. El código fuente está en `src/template.html` y `build.py`.
 
 ### Huellas SHA-256 de los archivos incluidos
 
@@ -50,7 +51,6 @@ b4c8353ded0d88d2e2009574a29eb4e0c3ff7e942ecdf51ef5f71566a9667f31  pdf.js     pdf
 9d7c43fb206dc9f48475228b46bf35f888fa9e6259da2e67d5a75c77049f2dc7  tesseract.js-core  tesseract-core-simd-lstm.wasm.js
 40be52f97b5d4eb7460073dc1f94cd546b27150333c0bf854ed7e7132db6bceb  modelo spa  spa.traineddata.gz
 0f9a5cad07941f0826586c94e089d89b918c46e5c17cf2d5a3c6f666e3bc694f  pdf-lib    pdf-lib.min.js
-3120abba1fd0ea031f25ab22ac93e726f6f63467da1a6349b82e82f3df5d775c  SheetJS    xlsx.mini.min.js
 ```
 
 ---
@@ -80,7 +80,6 @@ Busqué en cada archivo incluido funciones capaces de conectarse a la red (`fetc
 | Tesseract.js | `fetch` (1) e `importScripts` (1) | `cdn.jsdelivr.net` (3 menciones) | **Atención:** de fábrica, Tesseract.js descarga el motor y el modelo desde el CDN jsDelivr. Lo neutralicé así: (1) el motor ya va cargado dentro del mismo hilo, así que nunca llega a pedirlo; (2) la descarga del modelo se intercepta y se responde con el modelo embebido; (3) las rutas apuntan a nombres internos, no al CDN. Además, la regla de seguridad del punto 4.2 bloquearía cualquier intento. |
 | tesseract.js-core | `fetch` y `XMLHttpRequest` | Ninguna | Es código generado por Emscripten para cargar el módulo WebAssembly. En esta versión, el WebAssembly ya viene dentro del archivo, así que no descarga nada. |
 | pdf-lib | Ninguna | Solo el enlace al repositorio y a la licencia, dentro de comentarios | Sin acceso a la red. |
-| SheetJS | Ninguna | Solo espacios de nombres XML del formato de Office (`schemas.openxmlformats.org`, `w3.org`), que son identificadores de texto y no conexiones | Sin acceso a la red. |
 
 ### 4.2 Bloqueo de red a nivel navegador (Content-Security-Policy)
 
@@ -94,7 +93,7 @@ Con ella, Firefox **bloquea cualquier conexión a internet** que intente hacer l
 
 ### 4.3 Prueba real en Firefox
 
-Con tu autorización, ejecuté la herramienta en un Firefox aislado en mi entorno, nunca en tu equipo. Probé las 4 funciones con PDFs de prueba: un escaneo con páginas giradas, un resumen bancario digital y una tabla escaneada. Registré **todas** las solicitudes de red de la página.
+Con tu autorización, ejecuté la herramienta en un Firefox aislado en mi entorno, nunca en tu equipo. Probé las 4 funciones con PDFs de prueba: un escaneo con páginas giradas, un resumen bancario digital, tablas con formato (celdas combinadas, fondos de color, bordes, distintas tipografías) generadas con ReportLab y con LibreOffice, y una versión escaneada de esas tablas. Abrí los .xlsx generados con LibreOffice para verificar que el archivo sea válido. Registré **todas** las solicitudes de red de la página.
 
 **Resultado: 0 solicitudes a internet.** Solo hubo accesos `file:` (el propio HTML) y `blob:` (memoria interna).
 
@@ -102,7 +101,7 @@ Con tu autorización, ejecuté la herramienta en un Firefox aislado en mi entorn
 
 ## 5. Observaciones de seguridad
 
-- **SheetJS 0.18.5:** es la última versión publicada en npm. Las más nuevas, SheetJS las distribuye solo desde su propio servidor. Esta versión tiene dos fallas conocidas (CVE-2023-30533 y CVE-2024-22363), y **las dos afectan únicamente a la lectura** de planillas maliciosas. La herramienta solo **escribe** archivos .xlsx, nunca los lee, así que no la afectan.
+- **SheetJS** se quitó en la versión 2, junto con sus dos fallas conocidas de lectura (CVE-2023-30533 y CVE-2024-22363), que de todas formas no afectaban a la herramienta.
 - **pdf.js 6.5.438** ya incluye la corrección de la falla CVE-2024-4367 (corregida en la 4.2.67). Además, la desactivé por configuración (`isEvalSupported: false`).
 - Los PDFs que procesás se leen solo en la memoria de Firefox. No se guardan ni se envían a ningún lado, y al cerrar la pestaña desaparecen.
 
@@ -120,3 +119,15 @@ La primera vez que usás OCR en cada sesión tarda unos segundos más, porque de
 ## 7. Cómo regenerar el archivo
 
 `build.py` toma `src/template.html` y las librerías de `vendor/`, y genera `dist/Herramienta-PDF.html` con `python3 build.py`. No necesita conexión una vez que tenés las librerías.
+
+## 8. Cómo se reproduce el formato de las tablas (versión 2)
+
+1. Cada página se dibuja como imagen en memoria y se buscan **líneas horizontales y verticales** (incluso líneas claras sobre fondos oscuros) y **cambios de color de fondo**.
+2. Las líneas que se cruzan forman la **cuadrícula** de la tabla. Donde falta una línea entre dos celdas, esas celdas se **combinan**, igual que en el original.
+3. De cada celda se toman el **color de fondo**, los **bordes** de cada lado (fino, medio o grueso, con su color) y la **alineación** horizontal y vertical del texto.
+4. Del PDF se lee la **tipografía** de cada palabra (nombre, tamaño, negrita y cursiva). El **color del texto** se mide sobre la imagen. Las fuentes que no existen en Windows se reemplazan por su equivalente: Helvetica por Arial, Times por Times New Roman y Courier por Courier New.
+5. Las tablas **sin líneas** se detectan por la alineación de las columnas, y se conservan las líneas horizontales y los fondos alternados que tengan.
+6. En la hoja, cada tabla empieza en la columna A con los **anchos de columna y altos de fila** del PDF. Las líneas de cuadrícula de Excel quedan ocultas para que se vea como el original (se pueden activar en las opciones). La hoja queda configurada para imprimirse en el ancho de una página.
+7. En **PDFs escaneados**, antes del OCR se borran las líneas de la tabla y se invierten las celdas oscuras, para que el texto claro sobre fondo oscuro se pueda leer. El tamaño de letra y los colores se estiman a partir de la imagen.
+
+**Límites:** en tablas escaneadas, una línea muy tenue puede no detectarse y dos celdas pueden quedar combinadas. El OCR también puede confundir algún número, y en ese caso la celda queda como texto. Revisá siempre los totales.

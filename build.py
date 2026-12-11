@@ -12,7 +12,7 @@ assets = {
     "pdfjs": "pdfjs/pdf.min.mjs",
     "pdfjsworker": "pdfjs/pdf.worker.min.mjs",
     "pdflib": "pdf-lib/pdf-lib.min.js",
-    "xlsx": "sheetjs/xlsx.mini.min.js",
+
     "tesseract": "tesseract.js/tesseract.min.js",
     "tessworker": "tesseract.js/worker.min.js",
     "tesscore": "tesseract.js-core/tesseract-core-simd-lstm.wasm.js",

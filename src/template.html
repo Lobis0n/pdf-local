@@ -47,6 +47,8 @@ button.sec{background:#fff;border:1px solid var(--line);border-radius:8px;paddin
 .preview td{border:1px solid #e3e6ec;padding:2px 6px;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis}
 .preview td.n{text-align:right;color:#0b4f9c}
 .preview tr.t td{color:var(--muted);font-style:italic}
+.preview table.styled{table-layout:fixed;background:#fff}
+.preview table.styled td{border:1px dotted #eef0f3;padding:0 3px;font-size:14px;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:clip;max-width:none}
 footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 30px}
 .hidden{display:none}
 .badge{display:inline-block;background:var(--acc2);color:var(--acc);border-radius:20px;padding:2px 10px;font-size:12.5px;margin-left:6px}
@@ -111,7 +113,9 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 3
       <label><input type="checkbox" id="x-text" checked> Incluir el texto que no forma parte de tablas</label>
       <label><input type="checkbox" id="x-merge"> Unir descripciones partidas en varias líneas
         <span class="hint">Útil en resúmenes bancarios donde una descripción ocupa dos renglones.</span></label>
-      <label><input type="checkbox" id="x-dedupe" checked> Quitar encabezados de tabla repetidos en cada página</label>
+      <label><input type="checkbox" id="x-dedupe" checked> Quitar encabezados repetidos en tablas sin bordes que siguen en otra página</label>
+      <label><input type="checkbox" id="x-grid"> Mostrar las líneas de cuadrícula de Excel
+        <span class="hint">Desmarcado, la hoja se ve como el PDF: solo con los bordes que tiene la tabla original.</span></label>
       <label>Separación mínima entre columnas
         <select id="x-gap"><option value="0.45">Estrecha (columnas muy juntas)</option><option value="0.7" selected>Normal</option><option value="1.1">Amplia (si separa palabras de más)</option></select></label>
     </div>
@@ -143,11 +147,11 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 3
     <ul class="desc" style="margin:0;padding-left:18px">
       <li><b>OCR:</b> reconoce el texto de cada página escaneada con el motor Tesseract (modelo en español) y lo agrega como capa invisible sobre la imagen original. El PDF se ve igual, pero podés seleccionar, copiar y buscar texto.</li>
       <li><b>Achicar:</b> convierte cada página en una imagen optimizada a la resolución elegida. Las impresoras procesan estos archivos mucho más rápido porque no tienen que interpretar imágenes gigantes, transparencias ni dibujos complejos.</li>
-      <li><b>Excel y CSV:</b> lee la posición de cada palabra en la página, detecta renglones y columnas, y arma tablas. Si el PDF es escaneado (sin texto), primero aplica OCR automáticamente.</li>
+      <li><b>Excel y CSV:</b> detecta las tablas a partir de sus líneas, bordes y fondos de color, y lee la posición, tipografía y color de cada palabra. Con eso arma la misma tabla en Excel: celdas combinadas, anchos de columna, alto de filas, bordes y formato del texto. Las tablas sin líneas se detectan por la alineación de las columnas. Si el PDF es escaneado, primero aplica OCR.</li>
     </ul>
   </section>
 </main>
-<footer>Librerías incluidas: pdf.js (Apache 2.0), Tesseract.js y tesseract (Apache 2.0), pdf-lib (MIT), SheetJS Community (Apache 2.0). Funciona sin conexión.</footer>
+<footer>Librerías incluidas: pdf.js (Apache 2.0), Tesseract.js y tesseract (Apache 2.0), pdf-lib (MIT), Funciona sin conexión. El archivo Excel se genera con código propio.</footer>
 
 <!--ASSETS-->
 
@@ -187,7 +191,7 @@ function loadScript(url) {
   });
 }
 
-let _pdfjs, _pdflib, _xlsx, _tessLib;
+let _pdfjs, _pdflib, _tessLib;
 function getPdfjs() {
   return _pdfjs ??= (async () => {
     const lib = await import(await assetURL("pdfjs"));
@@ -196,7 +200,6 @@ function getPdfjs() {
   })();
 }
 function getPdfLib() { return _pdflib ??= assetURL("pdflib").then(loadScript).then(() => window.PDFLib); }
-function getXLSX() { return _xlsx ??= assetURL("xlsx").then(loadScript).then(() => window.XLSX); }
 
 class EmbeddedDataFactory {
   constructor() {}
@@ -212,7 +215,7 @@ async function openPdf(bytes, name) {
   const params = {
     data: bytes.slice(), BinaryDataFactory: EmbeddedDataFactory, useWorkerFetch: false,
     standardFontDataUrl: "embedded/", wasmUrl: "embedded/", cMapUrl: "embedded/",
-    isEvalSupported: false, enableXfa: false, disableFontFace: false, verbosity: 0,
+    isEvalSupported: false, enableXfa: false, fontExtraProperties: true, disableFontFace: false, verbosity: 0,
   };
   let password;
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -453,18 +456,35 @@ async function processPdfImages(file, mode, ui) {
   return { bytes: out, notes, inSize: bytes.length };
 }
 
-/* ---------- Extracción de tablas ---------- */
-function splitItem(str, x0, w, h, top, bottom, out) {
-  // separa un fragmento de texto en partes cuando contiene 2 o más espacios seguidos
+/* ---------- Extracción de tablas con formato ---------- */
+const PT_TOL = 3; // tolerancia en puntos
+
+function splitItem(str, x0, w, h, top, bottom, style, out) {
+  // separa un fragmento cuando contiene 2 o más espacios seguidos
   const len = str.length || 1; const cw = w / len;
   const re = /\S+(?: \S+)*/g; let m;
   while ((m = re.exec(str))) {
-    out.push({ x0: x0 + m.index * cw, x1: x0 + (m.index + m[0].length) * cw, top, bottom, h, text: m[0] });
+    out.push({ x0: x0 + m.index * cw, x1: x0 + (m.index + m[0].length) * cw, top, bottom, h, text: m[0], style });
   }
 }
+
+/* Nombre de fuente del PDF -> nombre de fuente de Excel */
+function fontFromPdf(f) {
+  let raw = ((f && f.name) || "").replace(/^[A-Z]{6}\+/, "");
+  const bold = !!(f && (f.bold || f.black)) || /bold|black|heavy|semibold|demi/i.test(raw);
+  const italic = !!(f && f.italic) || /italic|oblique/i.test(raw);
+  let fam = raw.split(/[-,]/)[0].replace(/(PSMT|PS|MT|Std|Pro|LT)$/g, "").replace(/(PSMT|PS|MT)$/g, "");
+  fam = fam.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/\s+(PS|MT)$/, "").trim();
+  const map = { "Helvetica": "Arial", "Helvetica Neue": "Arial", "Times": "Times New Roman", "Times Roman": "Times New Roman", "Courier": "Courier New", "Arial Unicode": "Arial" };
+  if (map[fam]) fam = map[fam];
+  if (!fam || /^g_/.test(fam) || fam.length < 2) fam = f && f.isSerifFont ? "Times New Roman" : (f && f.isMonospace ? "Courier New" : "Arial");
+  return { name: fam, bold, italic };
+}
+
 async function itemsFromPage(page, pdfjs) {
   const vp = page.getViewport({ scale: 1 });
   const tc = await page.getTextContent();
+  const fontCache = {};
   const out = [];
   for (const it of tc.items) {
     if (!it.str || !it.str.trim()) continue;
@@ -472,8 +492,13 @@ async function itemsFromPage(page, pdfjs) {
     const fh = Math.hypot(t[2], t[3]) || Math.hypot(t[0], t[1]) || 10;
     const ang = Math.atan2(t[1], t[0]);
     if (Math.abs(ang) > 0.2) continue; // texto vertical o inclinado (sellos, márgenes)
+    if (!fontCache[it.fontName]) {
+      let fo = null; try { fo = page.commonObjs.get(it.fontName); } catch (e) {}
+      fontCache[it.fontName] = fontFromPdf(fo);
+    }
+    const st = { ...fontCache[it.fontName], size: Math.round(fh * 2) / 2 };
     const w = it.width * vp.scale || fh * it.str.length * 0.5;
-    splitItem(it.str.replace(/\s/g, " "), t[4], w, fh, t[5] - fh * 0.8, t[5], out);
+    splitItem(it.str.replace(/\s/g, " "), t[4], w, fh, t[5] - fh * 0.8, t[5] + fh * 0.2, st, out);
   }
   return { items: out, width: vp.width, height: vp.height };
 }
@@ -481,10 +506,12 @@ function itemsFromOcr(data, dpiScale) {
   const out = [];
   for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
     const lh = (l.bbox.y1 - l.bbox.y0) / dpiScale;
+    const size = Math.max(6, Math.round(lh * 0.95 * 2) / 2);
     for (const w of l.words || []) {
       if (!w.text || !w.text.trim()) continue;
       const bb = w.bbox;
-      out.push({ x0: bb.x0 / dpiScale, x1: bb.x1 / dpiScale, top: bb.y0 / dpiScale, bottom: bb.y1 / dpiScale, h: Math.max(lh, (bb.y1 - bb.y0) / dpiScale) * 1.1, text: w.text.trim() });
+      out.push({ x0: bb.x0 / dpiScale, x1: bb.x1 / dpiScale, top: bb.y0 / dpiScale, bottom: bb.y1 / dpiScale, h: Math.max(lh, (bb.y1 - bb.y0) / dpiScale) * 1.1, text: w.text.trim(), ocr: true,
+        style: { name: "Arial", bold: !!w.is_bold, italic: !!w.is_italic, size } });
     }
   }
   return out;
@@ -492,7 +519,7 @@ function itemsFromOcr(data, dpiScale) {
 function median(a) { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; }
 
 function buildLines(items, gapFactor) {
-  items.sort((a, b) => (a.top + a.bottom) / 2 - (b.top + b.bottom) / 2);
+  items = [...items].sort((a, b) => (a.top + a.bottom) / 2 - (b.top + b.bottom) / 2);
   const lines = [];
   for (const it of items) {
     const mid = (it.top + it.bottom) / 2;
@@ -516,12 +543,13 @@ function buildLines(items, gapFactor) {
       const s = segs[segs.length - 1];
       const gap = s ? it.x0 - s.x1 : Infinity;
       if (s && gap < gapFactor * hh) {
-        s.text += (gap > 0.12 * hh && !s.text.endsWith(" ") ? " " : "") + it.text;
-        s.x1 = Math.max(s.x1, it.x1);
-      } else segs.push({ x0: it.x0, x1: it.x1, text: it.text });
+        s.text += ((it.ocr || gap > 0.12 * hh) && !s.text.endsWith(" ") ? " " : "") + it.text;
+        s.x1 = Math.max(s.x1, it.x1); s.items.push(it);
+      } else segs.push({ x0: it.x0, x1: it.x1, text: it.text, items: [it] });
     }
     for (const s of segs) s.text = s.text.replace(/\s+/g, " ").trim();
     L.segs = segs.filter(s => s.text);
+    L.x0 = Math.min(...L.items.map(i => i.x0)); L.x1 = Math.max(...L.items.map(i => i.x1));
   }
   return lines.filter(L => L.segs.length);
 }
@@ -543,24 +571,273 @@ function columnsFor(lines, width) {
     if (cov[x] <= thr) { const s = x; while (x <= last && cov[x] <= thr) x++; bounds.push((s + x) / 2); }
     else x++;
   }
-  return bounds; // límites entre columnas
+  return bounds;
 }
 function colIndex(bounds, s) {
   const c = (s.x0 + s.x1) / 2; let i = 0;
   while (i < bounds.length && c > bounds[i]) i++;
   return i;
 }
-
 function looksNumeric(s) { return /^[-+(]?\s*[$€]?\s*[\d.,]+\s*[%)-]?$/.test(s) && /\d/.test(s); }
 function looksDate(s) { return /^\d{1,2}[\/.-]\d{1,2}([\/.-]\d{2,4})?$/.test(s); }
 
-/* Devuelve bloques: {type:'table', rows:[[...]]} | {type:'text', text} */
-function blocksFromLines(lines, width, opts) {
+/* ---- Lectura de líneas, bordes y fondos desde la imagen de la página ---- */
+function detectRules(canvas, s) {
+  const W = canvas.width, H = canvas.height;
+  const d = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const L = new Uint8Array(W * H);
+  for (let i = 0, j = 0; j < L.length; i += 4, j++) L[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+  const minLen = Math.max(10, Math.round(12 * s));
+  const dd = Math.max(2, Math.round(1.6 * s));
+  const cdiff = (a, b) => { a *= 4; b *= 4; return Math.abs(d[a] - d[b]) + Math.abs(d[a + 1] - d[b + 1]) + Math.abs(d[a + 2] - d[b + 2]); };
+  const segs = { h: [], v: [] };
+  // dir 'h': recorre filas; dir 'v': recorre columnas
+  for (const dir of ["h", "v"]) {
+    const N = dir === "h" ? H : W, M = dir === "h" ? W : H;
+    const idx = dir === "h" ? (p, q) => p * W + q : (p, q) => q * W + p;
+    const step = dir === "h" ? W : 1; // vecino perpendicular
+    for (let p = dd; p < N - dd - 1; p++) {
+      let rs = -1, es = -1, sr = 0, sg = 0, sb = 0;
+      for (let q = 0; q <= M; q++) {
+        let isR = false, isE = false;
+        if (q < M) {
+          const k = idx(p, q); const v = L[k];
+          const ka = k - dd * step, kb = k + dd * step;
+          const la = L[ka] - v, lb = L[kb] - v;
+          isR = (la > 40 && lb > 40) || (cdiff(k, ka) > 45 && cdiff(k, kb) > 45 && cdiff(ka, kb) < 45) ||
+            (L[ka] < 150 && cdiff(k, ka) > 28 && cdiff(k, kb) > 28 && cdiff(ka, kb) < 16);
+          isE = cdiff(k, k + step) > 75;
+          if (isR) { sr += d[k * 4]; sg += d[k * 4 + 1]; sb += d[k * 4 + 2]; }
+        }
+        if (isR && rs < 0) { rs = q; sr = sg = sb = 0; if (q < M) { const k = idx(p, q); sr = d[k * 4]; sg = d[k * 4 + 1]; sb = d[k * 4 + 2]; } }
+        if (!isR && rs >= 0) { const n = q - rs; if (n >= minLen) segs[dir].push({ pos: p, a0: rs, a1: q, rule: true, rgb: [sr / n, sg / n, sb / n] }); rs = -1; }
+        if (isE && es < 0) es = q;
+        if (!isE && es >= 0) { if (q - es >= minLen) segs[dir].push({ pos: p + 0.5, a0: es, a1: q, rule: false }); es = -1; }
+      }
+    }
+  }
+  const tol = Math.max(2, 1.8 * s);
+  const merge = (list) => {
+    list.sort((a, b) => a.pos - b.pos || a.a0 - b.a0);
+    const lines = [];
+    for (const sg of list) {
+      let best = null;
+      for (let k = lines.length - 1; k >= 0; k--) {
+        const ln = lines[k];
+        if (sg.pos - ln.pmax > tol) break;
+        if (sg.a0 <= ln.a1 + tol && sg.a1 >= ln.a0 - tol) { best = ln; break; }
+      }
+      if (!best) { best = { pmin: sg.pos, pmax: sg.pos, a0: sg.a0, a1: sg.a1, rule: false, rows: new Set(), rgb: [0, 0, 0], rn: 0, epos: [] }; lines.push(best); }
+      best.pmin = Math.min(best.pmin, sg.pos); best.pmax = Math.max(best.pmax, sg.pos);
+      best.a0 = Math.min(best.a0, sg.a0); best.a1 = Math.max(best.a1, sg.a1);
+      if (sg.rule) { best.rule = true; best.rows.add(sg.pos); best.rgb[0] += sg.rgb[0]; best.rgb[1] += sg.rgb[1]; best.rgb[2] += sg.rgb[2]; best.rn++; }
+      else best.epos.push(sg.pos);
+    }
+    return lines.filter(l => l.a1 - l.a0 >= minLen).map(l => {
+      const pos = l.rule ? [...l.rows].reduce((a, b) => a + b, 0) / l.rows.size : (l.pmin + l.pmax) / 2;
+      return {
+        pos: pos / s, a0: l.a0 / s, a1: l.a1 / s, rule: l.rule,
+        width: l.rule ? Math.max(l.rows.size, (l.pmax - l.pmin) * 0.5) / s : 0,
+        color: l.rule ? rgbHex(l.rgb.map(v => v / l.rn)) : null,
+      };
+    });
+  };
+  const raw = { h: segs.h.filter(x => x.rule).map(x => ({ pos: x.pos / s, a0: x.a0 / s, a1: x.a1 / s })), v: segs.v.filter(x => x.rule).map(x => ({ pos: x.pos / s, a0: x.a0 / s, a1: x.a1 / s })) };
+  return { h: merge(segs.h), v: merge(segs.v), raw, data: d, W, H, s };
+}
+/* Prepara la imagen para el OCR: borra las líneas de las tablas e invierte las celdas oscuras (texto claro sobre fondo oscuro) */
+function eraseRules(canvas, R, f) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const W = canvas.width, H = canvas.height;
+  const img = ctx.getImageData(0, 0, W, H); const d = img.data;
+  const tables = findGridTables(R);
+  // 1) celdas con fondo oscuro: se invierten para que el OCR lea el texto claro
+  const done = new Uint8Array(W * H);
+  for (const T of tables) for (let r = 0; r < T.ys.length - 1; r++) for (let c = 0; c < T.xs.length - 1; c++) {
+    const fill = regionColor(R, T.xs[c] + 2, T.ys[r] + 2, T.xs[c + 1] - 2, T.ys[r + 1] - 2);
+    const lum = parseInt(fill.slice(0, 2), 16) * 0.3 + parseInt(fill.slice(2, 4), 16) * 0.59 + parseInt(fill.slice(4, 6), 16) * 0.11;
+    if (lum >= 110) continue;
+    for (let y = Math.max(0, Math.floor(T.ys[r] * f)); y < Math.ceil(T.ys[r + 1] * f) && y < H; y++)
+      for (let x = Math.max(0, Math.floor(T.xs[c] * f)); x < Math.ceil(T.xs[c + 1] * f) && x < W; x++) { const j = y * W + x; if (done[j]) continue; done[j] = 1; const i = j * 4; const v = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8); d[i] = d[i + 1] = d[i + 2] = v; }
+  }
+  // 2) se borran las líneas, pintándolas con el color más claro de sus dos lados
+  const inT = (x, y) => tables.some(t => x >= t.x0 - 4 && x <= t.x1 + 4 && y >= t.y0 - 4 && y <= t.y1 + 4);
+  const lumAt = (x, y) => { x = Math.max(0, Math.min(W - 1, Math.round(x))); y = Math.max(0, Math.min(H - 1, Math.round(y))); const i = (y * W + x) * 4; return [d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11, d[i], d[i + 1], d[i + 2]]; };
+  const paint = (x0, y0, x1, y1, A, B) => {
+    const a = lumAt(...A), b = lumAt(...B); const c = a[0] >= b[0] ? a : b;
+    for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(H - 1, Math.ceil(y1)); y++)
+      for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(W - 1, Math.ceil(x1)); x++) { const i = (y * W + x) * 4; d[i] = c[1]; d[i + 1] = c[2]; d[i + 2] = c[3]; }
+  };
+  const t = 1.6 * f;
+  for (const sg of R.raw.h) { const mid = (sg.a0 + sg.a1) / 2; if (!inT(mid, sg.pos) && sg.a1 - sg.a0 < 40) continue;
+    paint(sg.a0 * f - 2, sg.pos * f - t, sg.a1 * f + 2, sg.pos * f + t, [mid * f, sg.pos * f - t - 4], [mid * f, sg.pos * f + t + 4]); }
+  for (const sg of R.raw.v) { const mid = (sg.a0 + sg.a1) / 2; if (!inT(sg.pos, mid)) continue;
+    paint(sg.pos * f - t, sg.a0 * f - 2, sg.pos * f + t, sg.a1 * f + 2, [sg.pos * f - t - 4, mid * f], [sg.pos * f + t + 4, mid * f]); }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+function rgbHex(rgb) { return rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("").toUpperCase(); }
+function snapColor(hex, strong) {
+  const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+  if (r < 80 && g < 80 && b < 80 && Math.max(r, g, b) - Math.min(r, g, b) < 30) return "000000";
+  const wl = strong ? 205 : 243;
+  if (r > wl && g > wl && b > wl && Math.max(r, g, b) - Math.min(r, g, b) < (strong ? 40 : 10)) return "FFFFFF";
+  return hex;
+}
+/* Color predominante en un rectángulo (en puntos) */
+function regionColor(R, x0, y0, x1, y1) {
+  const { data, W, H, s } = R; const cnt = new Map(); let best = null, bn = 0;
+  const px0 = Math.max(0, Math.floor(x0 * s)), px1 = Math.min(W - 1, Math.ceil(x1 * s)), py0 = Math.max(0, Math.floor(y0 * s)), py1 = Math.min(H - 1, Math.ceil(y1 * s));
+  const stx = Math.max(1, Math.floor((px1 - px0) / 24)), sty = Math.max(1, Math.floor((py1 - py0) / 12));
+  for (let y = py0; y <= py1; y += sty) for (let x = px0; x <= px1; x += stx) {
+    const i = (y * W + x) * 4; const key = ((data[i] >> 3) << 10) | ((data[i + 1] >> 3) << 5) | (data[i + 2] >> 3);
+    const n = (cnt.get(key) || 0) + 1; cnt.set(key, n); if (n > bn) { bn = n; best = i; }
+  }
+  return best == null ? "FFFFFF" : snapColor(rgbHex([data[best], data[best + 1], data[best + 2]]));
+}
+/* Color del texto: píxeles más alejados del fondo dentro del rectángulo de la palabra */
+function textColor(R, it, bgHex) {
+  const { data, W, H, s } = R;
+  const br = parseInt(bgHex.slice(0, 2), 16), bg = parseInt(bgHex.slice(2, 4), 16), bb = parseInt(bgHex.slice(4, 6), 16);
+  const px0 = Math.max(0, Math.floor(it.x0 * s)), px1 = Math.min(W - 1, Math.ceil(it.x1 * s)), py0 = Math.max(0, Math.floor(it.top * s)), py1 = Math.min(H - 1, Math.ceil(it.bottom * s));
+  let maxD = 0; const pts = [];
+  for (let y = py0; y <= py1; y++) for (let x = px0; x <= px1; x += 1) {
+    const i = (y * W + x) * 4; const dist = Math.abs(data[i] - br) + Math.abs(data[i + 1] - bg) + Math.abs(data[i + 2] - bb);
+    if (dist > 60) { pts.push(i, dist); if (dist > maxD) maxD = dist; }
+  }
+  if (!pts.length) return "000000";
+  let r = 0, g = 0, b = 0, n = 0;
+  for (let k = 0; k < pts.length; k += 2) if (pts[k + 1] >= maxD * 0.8) { const i = pts[k]; r += data[i]; g += data[i + 1]; b += data[i + 2]; n++; }
+  return snapColor(rgbHex([r / n, g / n, b / n]), true);
+}
+
+function clusterVals(vals, tol) {
+  vals = [...vals].sort((a, b) => a - b); const out = [];
+  for (const v of vals) { if (out.length && v - out[out.length - 1].max <= tol) { const c = out[out.length - 1]; c.sum += v; c.n++; c.max = v; } else out.push({ sum: v, n: 1, max: v }); }
+  return out.map(c => c.sum / c.n);
+}
+const nearIdx = (arr, v) => { let bi = 0, bd = Infinity; arr.forEach((x, i) => { const dd = Math.abs(x - v); if (dd < bd) { bd = dd; bi = i; } }); return bi; };
+
+/* Busca tablas con cuadrícula (líneas horizontales + verticales que se cruzan) */
+function findGridTables(R) {
+  const H = R.h, V = R.v; const tol = PT_TOL;
+  const n = H.length + V.length; const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (let i = 0; i < H.length; i++) for (let j = 0; j < V.length; j++) {
+    const h = H[i], v = V[j];
+    if (v.pos >= h.a0 - tol && v.pos <= h.a1 + tol && h.pos >= v.a0 - tol && h.pos <= v.a1 + tol) parent[find(i)] = find(H.length + j);
+  }
+  const comps = new Map();
+  for (let i = 0; i < n; i++) { const r = find(i); if (!comps.has(r)) comps.set(r, { h: [], v: [] }); (i < H.length ? comps.get(r).h.push(H[i]) : comps.get(r).v.push(V[i - H.length])); }
+  const tables = [];
+  for (const c of comps.values()) {
+    if (c.h.length < 2 || c.v.length < 2) continue;
+    const x0 = Math.min(...c.h.map(l => l.a0), ...c.v.map(l => l.pos)), x1 = Math.max(...c.h.map(l => l.a1), ...c.v.map(l => l.pos));
+    const y0 = Math.min(...c.v.map(l => l.a0), ...c.h.map(l => l.pos)), y1 = Math.max(...c.v.map(l => l.a1), ...c.h.map(l => l.pos));
+    let xs = clusterVals([x0, x1, ...c.v.map(l => l.pos)], tol), ys = clusterVals([y0, y1, ...c.h.map(l => l.pos)], tol);
+    xs = xs.filter((x, i) => i === 0 || x - xs[i - 1] >= 2.5); ys = ys.filter((y, i) => i === 0 || y - ys[i - 1] >= 2.5);
+    if (xs.length < 2 || ys.length < 2) continue;
+    if (xs.length === 2 && ys.length === 2) continue; // un recuadro simple no es una tabla
+    tables.push({ x0, y0, x1, y1, xs, ys, h: c.h, v: c.v });
+  }
+  return tables;
+}
+function lineAt(lines, pos, from, to, tol = PT_TOL) {
+  const mid = (from + to) / 2;
+  return lines.find(l => Math.abs(l.pos - pos) <= tol && l.a0 - tol <= mid && l.a1 + tol >= mid) || null;
+}
+function borderOf(l) {
+  if (!l || !l.rule) return null;
+  const st = l.width >= 2.6 ? "thick" : l.width >= 1.4 ? "medium" : "thin";
+  return { style: st, color: l.color || "000000" };
+}
+
+/* Convierte una tabla con cuadrícula en celdas (con combinadas, bordes y fondos) */
+function buildGrid(T, items, R, opts) {
+  const inside = items.filter(it => { const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2; return cx > T.x0 && cx < T.x1 && cy > T.y0 && cy < T.y1; });
+  // columnas virtuales: cuando una celda contiene texto en columnas claramente separadas (tablas sin líneas verticales)
+  const extraX = [];
+  for (let c = 0; c < T.xs.length - 1; c++) {
+    const colItems = inside.filter(it => { const cx = (it.x0 + it.x1) / 2; return cx > T.xs[c] && cx < T.xs[c + 1]; });
+    const lines = buildLines(colItems, opts.gap);
+    if (lines.filter(L => L.segs.length >= 2).length >= 2) {
+      for (const b of columnsFor(lines, T.x1 + 5)) if (b > T.xs[c] + 3 && b < T.xs[c + 1] - 3) extraX.push(b);
+    }
+  }
+  const xs = [...T.xs, ...extraX].sort((a, b) => a - b), ys = T.ys;
+  const virtual = new Set(extraX.map(x => x.toFixed(2)));
+  const nR = ys.length - 1, nC = xs.length - 1;
+  const vb = (r, c) => virtual.has(xs[c].toFixed(2)) || !!lineAt(T.v, xs[c], ys[r], ys[r + 1]); // límite a la izquierda de la columna c
+  const hb = (r, c) => !!lineAt(T.h, ys[r], xs[c], xs[c + 1]);                                    // límite arriba de la fila r
+  const owner = Array.from({ length: nR }, () => new Array(nC).fill(-1));
+  const cells = [];
+  for (let r = 0; r < nR; r++) for (let c = 0; c < nC; c++) {
+    if (owner[r][c] >= 0) continue;
+    let cs = 1; while (c + cs < nC && !vb(r, c + cs) && owner[r][c + cs] < 0) cs++;
+    let rs = 1;
+    while (r + rs < nR) {
+      let ok = true;
+      for (let k = c; k < c + cs; k++) if (hb(r + rs, k) || owner[r + rs][k] >= 0) { ok = false; break; }
+      for (let k = c + 1; k < c + cs && ok; k++) if (vb(r + rs, k)) ok = false;
+      if (!ok) break; rs++;
+    }
+    const id = cells.length;
+    for (let a = r; a < r + rs; a++) for (let b = c; b < c + cs; b++) owner[a][b] = id;
+    cells.push({ r, c, rs, cs, x0: xs[c], x1: xs[c + cs], y0: ys[r], y1: ys[r + rs], items: [] });
+  }
+  for (const it of inside) {
+    const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2;
+    let c = 0; while (c < nC - 1 && cx > xs[c + 1]) c++;
+    let r = 0; while (r < nR - 1 && cy > ys[r + 1]) r++;
+    cells[owner[r][c]].items.push(it);
+  }
+  for (const cell of cells) {
+    const fill = regionColor(R, cell.x0 + 1.5, cell.y0 + 1.5, cell.x1 - 1.5, cell.y1 - 1.5);
+    finishCell(cell, R, fill, opts);
+    // bordes de cada lado
+    cell.border = {
+      top: borderOf(lineAt(T.h, cell.y0, cell.x0, cell.x1)), bottom: borderOf(lineAt(T.h, cell.y1, cell.x0, cell.x1)),
+      left: borderOf(lineAt(T.v, cell.x0, cell.y0, cell.y1)), right: borderOf(lineAt(T.v, cell.x1, cell.y0, cell.y1)),
+    };
+  }
+  unifyColors(cells.map(c => [c, "fill"]));
+  return { kind: "grid", x0: T.x0, x1: T.x1, y0: T.y0, y1: T.y1, xs, ys, cells, used: inside };
+}
+
+/* Texto, estilo y alineación de una celda a partir de sus palabras */
+/* Agrupa colores casi iguales (variaciones del escaneo o del suavizado) en uno solo */
+function unifyColors(refs) {
+  const cnt = new Map(); for (const [o, k] of refs) if (o[k]) cnt.set(o[k], (cnt.get(o[k]) || 0) + 1);
+  const keys = [...cnt.keys()].sort((a, b) => cnt.get(b) - cnt.get(a));
+  const rgb = (h) => [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16));
+  const rep = new Map();
+  for (const k of keys) { const a = rgb(k); const m = [...new Set(rep.values())].find(r => { const b = rgb(r); return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]) < 36; }); rep.set(k, m || k); }
+  for (const [o, k] of refs) if (o[k]) o[k] = rep.get(o[k]);
+}
+function finishCell(cell, R, fill, opts) {
+  cell.fill = fill && fill !== "FFFFFF" ? fill : null;
+  if (!cell.items.length) { cell.text = ""; cell.style = null; return; }
+  const lines = buildLines(cell.items, opts.gap);
+  cell.text = lines.map(L => L.segs.map(s => s.text).join(" ")).join("\n");
+  // estilo predominante: el de la palabra con más caracteres
+  const main = cell.items.reduce((a, b) => (b.text.length > a.text.length ? b : a));
+  const color = R ? textColor(R, main, fill || "FFFFFF") : "000000";
+  cell.style = { ...main.style, color };
+  const minX = Math.min(...cell.items.map(i => i.x0)), maxX = Math.max(...cell.items.map(i => i.x1));
+  const minY = Math.min(...cell.items.map(i => i.top)), maxY = Math.max(...cell.items.map(i => i.bottom));
+  const lg = minX - cell.x0, rg = cell.x1 - maxX, tg = minY - cell.y0, bg = cell.y1 - maxY;
+  const w = cell.x1 - cell.x0, h = cell.y1 - cell.y0;
+  cell.h = Math.abs(lg - rg) < Math.max(3, 0.12 * w) && lg > 2 ? "center" : (rg < lg ? "right" : "left");
+  cell.v = Math.abs(tg - bg) < Math.max(2, 0.2 * h) ? "center" : (bg < tg ? "bottom" : "top");
+  cell.wrap = lines.length > 1;
+}
+
+/* Tablas sin líneas: agrupa por renglones y columnas alineadas */
+function textBlocks(lines, width, R, opts) {
   const blocks = []; let region = null; let pend = [];
   const closeRegion = () => {
-    if (region) { blocks.push({ type: "region", lines: region }); region = null; }
-    for (const L of pend) blocks.push({ type: "text", text: L.segs.map(s => s.text).join(" "), line: L });
-    pend = [];
+    if (region) blocks.push({ type: "region", lines: region }); region = null;
+    for (const L of pend) blocks.push({ type: "text", line: L }); pend = [];
   };
   let prev = null;
   for (const L of lines) {
@@ -570,70 +847,123 @@ function blocksFromLines(lines, width, opts) {
       else { closeRegion(); region = [L]; }
     } else {
       if (region && !bigGap && pend.length < 2) pend.push(L);
-      else { closeRegion(); blocks.push({ type: "text", text: L.segs[0].text, line: L }); }
+      else { closeRegion(); blocks.push({ type: "text", line: L }); }
     }
     prev = L;
   }
   closeRegion();
-  // convertir regiones en tablas
   const out = [];
   for (const b of blocks) {
-    if (b.type !== "region") { out.push(b); continue; }
-    const multiCount = b.lines.filter(L => L.segs.length >= 2).length;
-    if (multiCount < 2) { for (const L of b.lines) out.push({ type: "text", text: L.segs.map(s => s.text).join("  ") }); continue; }
+    if (b.type === "text" || b.lines.filter(L => L.segs.length >= 2).length < 2) {
+      for (const L of (b.type === "text" ? [b.line] : b.lines)) out.push(textLineObj(L, R, opts));
+      continue;
+    }
     const bounds = columnsFor(b.lines, width);
     const ncol = bounds.length + 1;
     let rows = b.lines.map(L => {
-      const r = new Array(ncol).fill("");
-      for (const s of L.segs) { const c = colIndex(bounds, s); r[c] = r[c] ? r[c] + " " + s.text : s.text; }
-      r._line = L; return r;
+      const segsBy = Array.from({ length: ncol }, () => []);
+      for (const s of L.segs) segsBy[colIndex(bounds, s)].push(s);
+      return { line: L, segsBy };
     });
-    // quitar columnas vacías
-    const used = []; for (let c = 0; c < ncol; c++) if (rows.some(r => r[c])) used.push(c);
-    rows = rows.map(r => { const n = used.map(c => r[c]); n._line = r._line; return n; });
     if (opts.merge) {
       const merged = [];
       for (const r of rows) {
         const p = merged[merged.length - 1];
-        const filled = r.filter(Boolean).length;
-        const close = p && (r._line.top - p._line.bottom) < 0.9 * r._line.h;
-        if (p && close && !r[0] && filled <= Math.max(1, Math.floor(r.length / 3)) &&
-            !r.some(v => v && (looksNumeric(v) || looksDate(v)))) {
-          r.forEach((v, c) => { if (v) p[c] = p[c] ? p[c] + " " + v : v; });
-          p._line = { ...p._line, bottom: r._line.bottom };
+        const filled = r.segsBy.filter(x => x.length).length;
+        const close = p && (r.line.top - p.line.bottom) < 0.9 * r.line.h;
+        const txt = r.segsBy.flat().map(s => s.text);
+        if (p && close && !r.segsBy[0].length && filled <= Math.max(1, Math.floor(ncol / 3)) && !txt.some(v => looksNumeric(v) || looksDate(v))) {
+          r.segsBy.forEach((x, c) => p.segsBy[c].push(...x)); p.line = { ...p.line, bottom: r.line.bottom }; p.multi = true;
         } else merged.push(r);
       }
       rows = merged;
     }
-    out.push({ type: "table", rows });
+    // límites reales de cada columna
+    const edges = [Math.min(...b.lines.map(L => L.x0)) - 2];
+    for (const bd of bounds) edges.push(bd);
+    edges.push(Math.max(...b.lines.map(L => L.x1)) + 2);
+    // franja vertical de cada renglón (hasta la mitad del espacio con los vecinos, o hasta una línea)
+    const ruleBetween = (a, b, x0, x1) => R.h.filter(l => l.rule && l.pos >= a && l.pos <= b && l.a0 <= x0 + 6 && l.a1 >= x1 - 6).sort((p, q) => q.width - p.width)[0] || null;
+    const tx0 = edges[0], tx1 = edges[edges.length - 1];
+    const bands = rows.map((r, i) => {
+      const prev = rows[i - 1], next = rows[i + 1];
+      const lh = r.line.bottom - r.line.top;
+      const topLine = ruleBetween(prev ? prev.line.bottom - 1 : r.line.top - lh, r.line.top + 1, tx0, tx1);
+      const botLine = ruleBetween(r.line.bottom - 1, next ? next.line.top + 1 : r.line.bottom + lh, tx0, tx1);
+      const y0 = topLine ? topLine.pos : (prev ? (prev.line.bottom + r.line.top) / 2 : r.line.top - Math.min(4, lh * 0.3));
+      const y1 = botLine ? botLine.pos : (next ? (r.line.bottom + next.line.top) / 2 : r.line.bottom + Math.min(4, lh * 0.3));
+      return { y0, y1, top: borderOf(topLine), bottom: borderOf(botLine) };
+    });
+    const outRows = rows.map((r, i) => ({
+      y0: bands[i].y0, y1: bands[i].y1,
+      cells: r.segsBy.map((segs, c) => {
+        const cell = { x0: edges[c], x1: edges[c + 1], y0: bands[i].y0, y1: bands[i].y1, items: segs.flatMap(s => s.items) };
+        const fill = regionColor(R, cell.x0 + 1, cell.y0 + 1, cell.x1 - 1, cell.y1 - 1);
+        finishCell(cell, R, fill, opts);
+        if (r.multi) cell.text = segs.map(s => s.text).join(" ");
+        cell.v = "center"; cell.wrap = false;
+        cell.border = { top: bands[i].top, bottom: bands[i].bottom, left: null, right: null };
+        if (!segs.length && !cell.fill && !cell.border.top && !cell.border.bottom) return null;
+        return cell;
+      }),
+    }));
+    // alineación por columna: se mira si los textos coinciden por la izquierda, el centro o la derecha
+    for (let c = 0; c < ncol; c++) {
+      const cs = outRows.map(r => r.cells[c]).filter(x => x && x.items.length);
+      if (cs.length < 2) continue;
+      const spread = (f) => { const v = cs.map(f); return Math.max(...v) - Math.min(...v); };
+      const L = spread(x => Math.min(...x.items.map(i => i.x0))), Rr = spread(x => Math.max(...x.items.map(i => i.x1)));
+      const C = spread(x => (Math.min(...x.items.map(i => i.x0)) + Math.max(...x.items.map(i => i.x1))) / 2);
+      const al = Rr + 0.5 < L && Rr <= C ? "right" : (C + 0.5 < L && C < Rr ? "center" : "left");
+      for (const x of cs) x.h = al;
+    }
+    out.push({ kind: "rows", x0: edges[0], x1: edges[edges.length - 1], y0: outRows[0].y0, y1: outRows[outRows.length - 1].y1, edges, rows: outRows });
   }
   return out;
 }
+function textLineObj(L, R, opts) {
+  const cell = { x0: L.x0, x1: L.x1, y0: L.top, y1: L.bottom, items: L.items };
+  finishCell(cell, R, null, opts);
+  cell.text = L.segs.map(s => s.text).join(L.segs.length > 1 ? "   " : " ");
+  cell.h = "left"; cell.v = "bottom"; cell.wrap = false;
+  return { kind: "text", x0: L.x0, x1: L.x1, y0: L.top, y1: L.bottom, cell };
+}
 
 /* Corrige confusiones típicas del OCR (l/1, O/0) en columnas numéricas o de códigos */
-function fixOcrColumns(rows) {
-  const nc = Math.max(0, ...rows.map(r => r.length));
+function fixOcrText(objs) {
   const swap = (v) => v.replace(/[lI|]/g, "1").replace(/[Oo]/g, "0");
-  for (let c = 0; c < nc; c++) {
-    const vals = rows.map(r => r[c]).filter(Boolean);
-    if (vals.length < 3) continue;
+  const fixCol = (cells) => {
+    const vals = cells.map(c => c.text).filter(Boolean);
+    if (vals.length < 3) return;
     if (vals.filter(looksNumeric).length >= 0.6 * vals.length) {
-      for (const r of rows) if (r[c] && !looksNumeric(r[c]) && looksNumeric(swap(r[c]))) r[c] = swap(r[c]);
-      continue;
+      for (const c of cells) if (c.text && !looksNumeric(c.text) && looksNumeric(swap(c.text))) c.text = swap(c.text);
+      return;
     }
-    // columnas de códigos tipo "A101": se elige el largo de prefijo de letras que explica más celdas
     let bestP = 0, bestN = 0;
     for (let p = 1; p <= 4; p++) {
       const n = vals.filter(v => v.length > p && /^[A-Za-z]+$/.test(v.slice(0, p)) && /^\d+$/.test(swap(v.slice(p)))).length;
       if (n > bestN) { bestN = n; bestP = p; }
     }
-    if (bestP && bestN >= 0.6 * vals.length) {
-      for (const r of rows) {
-        const v = r[c]; if (!v || v.length <= bestP) continue;
-        const f = v.slice(0, bestP) + swap(v.slice(bestP));
-        if (/^[A-Za-z]+$/.test(v.slice(0, bestP)) && /^\d+$/.test(f.slice(bestP))) r[c] = f;
-      }
+    if (bestP && bestN >= 0.6 * vals.length) for (const c of cells) {
+      const v = c.text; if (!v || v.length <= bestP) continue;
+      const f = v.slice(0, bestP) + swap(v.slice(bestP));
+      if (/^[A-Za-z]+$/.test(v.slice(0, bestP)) && /^\d+$/.test(f.slice(bestP))) c.text = f;
     }
+  };
+  // en páginas escaneadas el tamaño de letra estimado varía: se usa el típico de cada tabla
+  for (const o of objs) {
+    const cells = o.kind === "grid" ? o.cells : o.kind === "rows" ? o.rows.flatMap(r => r.cells).filter(Boolean) : [];
+    const sizes = cells.filter(c => c.style).map(c => c.style.size); const ms = median(sizes);
+    for (const c of cells) if (c.style && ms) c.style.size = ms;
+    const colorRefs = cells.filter(c => c.style).map(c => [c.style, "color"]); unifyColors(colorRefs);
+  }
+  for (const o of objs) {
+    const cells = o.kind === "grid" ? o.cells : o.kind === "rows" ? o.rows.flatMap(r => r.cells).filter(Boolean) : [];
+    for (const c of cells) if (c.text) c.text = c.text.replace(/^[—–|_~]+\s*(?=[-$€(\d])/, "").replace(/\s*[—–|_~]+$/, "");
+  }
+  for (const o of objs) {
+    if (o.kind === "grid") { const by = {}; for (const c of o.cells) (by[c.c] ||= []).push(c); Object.values(by).forEach(fixCol); }
+    if (o.kind === "rows") { const n = o.edges.length - 1; for (let c = 0; c < n; c++) fixCol(o.rows.map(r => r.cells[c]).filter(Boolean)); }
   }
 }
 
@@ -641,50 +971,72 @@ async function extractTables(file, ui, opts) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const doc = await openPdf(bytes, file.name);
   const pdfjs = await getPdfjs();
-  const pages = []; let ocrPages = 0;
+  const pages = []; let ocrPages = 0, gridCount = 0;
   for (let i = 1; i <= doc.numPages; i++) {
     if (ui.cancelled()) throw new Error("Cancelado");
-    ui.progress((i - 1) / doc.numPages, `Leyendo página ${i} de ${doc.numPages}`);
+    ui.progress((i - 1) / doc.numPages, `Analizando página ${i} de ${doc.numPages}`);
     const page = await doc.getPage(i);
-    let { items, width } = await itemsFromPage(page, pdfjs); let isOcr = false;
+    let r = await renderPage(page, 144);
+    let { items, width, height } = await itemsFromPage(page, pdfjs); let isOcr = false;
+    let R;
     if (items.reduce((n, it) => n + it.text.length, 0) < 20) {
       await getOcr(ui.status);
       ui.status(`Página ${i}: sin texto, aplicando OCR…`);
-      const r = await renderPage(page, 300);
-      const res = await ocrBest(despeckle(r.canvas), r.dpi, { blocks: true }, true);
-      let data = res.data;
-      if (res.k) { /* página girada: las coordenadas corresponden a la imagen girada */ }
-      items = itemsFromOcr(data, r.dpi / 72);
-      width = (res.k % 2 ? r.canvas.height : r.canvas.width) / (r.dpi / 72);
+      const big = await renderPage(page, 300);
+      despeckle(big.canvas);
+      const f = big.dpi / 72;
+      // las líneas de la tabla confunden al OCR: se detectan y se borran antes de reconocer
+      const prep = (img) => { const RR = detectRules(scaleCanvas(img, 144 / big.dpi), 2); return { RR, clean: eraseRules(cloneCanvas(img), RR, f) }; };
+      let img = big.canvas, P = prep(img);
+      let res = await ocrBest(P.clean, big.dpi, { blocks: true }, true);
+      if (res.k) { img = rotateCanvas(big.canvas, res.k); P = prep(img); res = { data: await ocrCanvas(P.clean, big.dpi, { blocks: true }), k: res.k }; }
+      items = itemsFromOcr(res.data, f);
+      width = img.width / f; height = img.height / f;
+      R = P.RR;
       ocrPages++; isOcr = true;
+    } else {
+      R = detectRules(r.canvas, r.dpi / 72);
     }
-    const lines = buildLines(items, opts.gap);
-    const blocks = blocksFromLines(lines, width, opts);
-    if (isOcr) for (const b of blocks) if (b.type === "table") fixOcrColumns(b.rows);
-    pages.push(blocks);
+    const objs = [];
+    const grids = findGridTables(R).map(T => buildGrid(T, items, R, opts)).filter(g => g.used.length);
+    gridCount += grids.length;
+    const usedSet = new Set(grids.flatMap(g => g.used));
+    objs.push(...grids);
+    const rest = items.filter(it => !usedSet.has(it));
+    objs.push(...textBlocks(buildLines(rest, opts.gap), width, R, opts));
+    if (isOcr) fixOcrText(objs);
+    objs.sort((a, b) => a.y0 - b.y0);
+    pages.push({ objs, width, height });
   }
   await (doc.loadingTask ? doc.loadingTask.destroy() : doc.cleanup());
-  // quitar encabezados repetidos
-  if (opts.dedupe) {
-    const isHeader = (r) => r.filter(Boolean).length >= 2 && !r.some(v => v && (looksNumeric(v) || looksDate(v)));
-    const seen = new Set();
-    for (const blocks of pages) for (const b of blocks) {
-      if (b.type !== "table") continue;
-      for (let k = 0; k < Math.min(4, b.rows.length); k++) {
-        const r = b.rows[k]; if (!isHeader(r)) continue;
-        const key = r.join("\u0001");
-        if (seen.has(key) && b.rows.length > 1) { b.rows.splice(k, 1); k--; }
-        else seen.add(key);
-      }
+  if (opts.dedupe) dedupeHeaders(pages);
+  return { pages, ocrPages, gridCount };
+}
+function rowTexts(o) {
+  if (o.kind === "rows") return o.rows.map(r => r.cells.map(c => (c ? c.text : "")));
+  if (o.kind === "grid") { const nR = o.ys.length - 1, nC = o.xs.length - 1; const m = Array.from({ length: nR }, () => new Array(nC).fill("")); for (const c of o.cells) m[c.r][c.c] = c.text; return m; }
+  return [[o.cell.text]];
+}
+/* En tablas "sueltas" (sin cuadrícula) que continúan en otra página, quita el encabezado repetido */
+function dedupeHeaders(pages) {
+  const isHeader = (r) => r.filter(Boolean).length >= 2 && !r.some(v => v && (looksNumeric(v) || looksDate(v)));
+  const seen = new Set();
+  for (const p of pages) for (const o of p.objs) {
+    if (o.kind !== "rows") continue;
+    for (let k = 0; k < Math.min(4, o.rows.length); k++) {
+      const r = o.rows[k].cells.map(c => (c ? c.text : "")); if (!isHeader(r)) continue;
+      const key = r.join("\u0001");
+      if (seen.has(key) && o.rows.length > 1) { o.rows.splice(k, 1); k--; } else seen.add(key);
     }
+    if (o.rows.length) { o.y0 = o.rows[0].y0; }
   }
-  return { pages, ocrPages };
+  for (const p of pages) p.objs = p.objs.filter(o => o.kind !== "rows" || o.rows.length);
 }
 
 /* ---------- Conversión de valores ---------- */
 function detectNumFormat(pages) {
   let es = 0, en = 0;
-  for (const blocks of pages) for (const b of blocks) if (b.type === "table") for (const r of b.rows) for (const v of r) {
+  for (const p of pages) for (const o of p.objs) if (o.kind !== "text") for (const r of rowTexts(o)) for (const v of r) {
     if (!v) continue;
     if (/\d\.\d{3},\d/.test(v) || /^[-$(\s]*\d+,\d{1,2}\b/.test(v) || /\d,\d{2}$/.test(v)) es++;
     if (/\d,\d{3}\.\d/.test(v) || /^[-$(\s]*\d+\.\d{1,2}\b/.test(v) && !/\d\.\d{3}/.test(v)) en++;
@@ -696,18 +1048,18 @@ function parseNumber(s, fmt) {
   if (/^\(.*\)$/.test(t)) { neg = true; t = t.slice(1, -1).trim(); }
   if (/^[-−–]/.test(t)) { neg = true; t = t.slice(1).trim(); }
   if (/[-−]$/.test(t) && t.length > 1) { neg = true; t = t.slice(0, -1).trim(); }
-  t = t.replace(/^(U\$S|US\$|USD|ARS|\$|€)\s*/i, "");
+  let cur = ""; const cm = /^(U\$S|US\$|USD|ARS|\$|€)\s*/i.exec(t); if (cm) { cur = cm[1]; t = t.slice(cm[0].length); }
   if (/^[-−–]/.test(t)) { neg = true; t = t.slice(1).trim(); }
   if (t.endsWith("%")) { pct = true; t = t.slice(0, -1).trim(); }
   const re = fmt === "es" ? /^(\d{1,3}(?:\.\d{3})+|\d+)(,\d+)?$/ : /^(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?$/;
   const m = re.exec(t); if (!m) return null;
-  if (/^0\d/.test(t)) return null;                    // códigos con ceros a la izquierda
-  if (t.replace(/\D/g, "").length > 15) return null;   // números de cuenta largos
+  if (/^0\d/.test(t)) return null;
+  if (t.replace(/\D/g, "").length > 15) return null;
   const dec = m[2] ? m[2].length - 1 : 0;
   const v = fmt === "es" ? Number(t.replace(/\./g, "").replace(",", ".")) : Number(t.replace(/,/g, ""));
   if (!isFinite(v)) return null;
   const thousands = /[.,]\d{3}/.test(m[1]);
-  return { v: (neg ? -v : v) / (pct ? 100 : 1), dec, pct, thousands };
+  return { v: (neg ? -v : v) / (pct ? 100 : 1), dec, pct, thousands, cur };
 }
 function parseDate(s, fmt) {
   const m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2}|\d{4})$/.exec(s.trim());
@@ -719,106 +1071,299 @@ function parseDate(s, fmt) {
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
   const dt = Date.UTC(y, mo - 1, d);
   if (new Date(dt).getUTCDate() !== d) return null;
-  return (dt - Date.UTC(1899, 11, 30)) / 86400000;
+  return { v: (dt - Date.UTC(1899, 11, 30)) / 86400000, z: m[3].length === 2 ? "dd/mm/yy" : "dd/mm/yyyy" };
 }
-function typedCell(v, fmt) {
-  if (fmt !== "text") {
+function typedValue(v, fmt) {
+  if (fmt !== "text" && v && !v.includes("\n")) {
     const d = parseDate(v, fmt);
-    if (d != null) return { t: "n", v: d, z: "dd/mm/yyyy" };
+    if (d) return { t: "n", v: d.v, z: d.z };
     const n = parseNumber(v, fmt);
     if (n) {
       const decs = n.dec ? "." + "0".repeat(Math.min(n.dec, 6)) : "";
-      const z = n.pct ? "0" + (n.dec ? "." + "0".repeat(n.dec) : "") + "%" : (n.thousands || n.dec ? "#,##0" + decs : "0");
+      let z = n.pct ? "0" + decs + "%" : (n.thousands || n.dec ? "#,##0" + decs : "0");
+      if (n.cur) z = `"${n.cur.replace(/"/g, "")} "` + z;
+      if (/^\(.*\)$/.test(v.trim())) z = z + ";(" + z + ")";
       return { t: "n", v: n.v, z };
     }
   }
   return { t: "s", v };
 }
 
-/* Filas finales: [{cells:[...], kind:'table'|'text'|'blank', page, table}] */
-function flattenRows(pages, includeText) {
-  const out = []; let tableNo = 0;
-  pages.forEach((blocks, pi) => {
-    let lastKind = null;
-    for (const b of blocks) {
-      if (b.type === "text") {
-        if (!includeText) continue;
-        if (lastKind === "table") out.push({ cells: [], kind: "blank", page: pi });
-        out.push({ cells: [b.text], kind: "text", page: pi });
-        lastKind = "text";
-      } else {
-        tableNo++;
-        if (lastKind) out.push({ cells: [], kind: "blank", page: pi });
-        for (const r of b.rows) out.push({ cells: [...r], kind: "table", page: pi, table: tableNo });
-        lastKind = "table";
+/* ---------- Armado de la hoja (posiciones -> filas y columnas de Excel) ---------- */
+function buildSheetModel(objs, opts) {
+  const model = { cells: new Map(), merges: [], rowHt: [], colW: [] };
+  if (!objs.length) return model;
+  // Cada tabla usa sus propias columnas desde la columna A. Los anchos salen de la tabla principal
+  // (la de más celdas), así no se crean celdas combinadas artificiales y la planilla sigue siendo útil.
+  const widthsOf = (o) => { const e = o.kind === "grid" ? o.xs : o.edges; return e.slice(1).map((x, i) => x - e[i]); };
+  const tables = objs.filter(o => o.kind !== "text");
+  const size = (o) => o.kind === "grid" ? o.cells.length * 2 : o.rows.length * (o.edges.length - 1);
+  const primary = tables.reduce((a, b) => (!a || size(b) > size(a) ? b : a), null);
+  // ancho de cada columna: el mayor entre las tablas de la hoja, para que ningún dato quede cortado
+  for (const t of tables) widthsOf(t).forEach((w, i) => { model.colW[i] = Math.max(model.colW[i] || 0, w); });
+  if (!model.colW.length) model.colW[0] = 400;
+  let row = 0; let cursor = objs[0].y0;
+  const put = (r, c, cell, val) => model.cells.set(r + "," + c, { ...(model.cells.get(r + "," + c) || {}), ...cell, ...(val !== undefined ? { val } : {}) });
+  const styleOf = (cell) => ({ font: cell.style ? { name: cell.style.name, size: Math.max(6, Math.min(72, cell.style.size)), bold: cell.style.bold, italic: cell.style.italic, color: cell.style.color } : null,
+    fill: cell.fill || null, h: cell.h, v: cell.v, wrap: cell.wrap });
+  for (let k = 0; k < objs.length; k++) {
+    const o = objs[k];
+    const gap = o.y0 - cursor;
+    if (gap > 4 && row > 0) { model.rowHt[row] = Math.min(gap, 60); row++; }
+    if (o.kind === "grid") {
+      const base = row;
+      for (let r = 0; r < o.ys.length - 1; r++) model.rowHt[base + r] = o.ys[r + 1] - o.ys[r];
+      for (const c of o.cells) {
+        const c0 = c.c, c1 = c.c + c.cs - 1;
+        const r0 = base + c.r, r1 = base + c.r + c.rs - 1;
+        const st = styleOf(c);
+        const val = c.text ? typedValue(c.text, opts.fmt) : null;
+        for (let rr = r0; rr <= r1; rr++) for (let cc = c0; cc <= c1; cc++) {
+          const b = { top: rr === r0 ? c.border.top : null, bottom: rr === r1 ? c.border.bottom : null, left: cc === c0 ? c.border.left : null, right: cc === c1 ? c.border.right : null };
+          put(rr, cc, { style: { ...st, border: b } }, rr === r0 && cc === c0 ? val : undefined);
+        }
+        if (r1 > r0 || c1 > c0) model.merges.push([r0, c0, r1, c1]);
       }
+      row = base + o.ys.length - 1; cursor = o.y1;
+    } else if (o.kind === "rows") {
+      o.rows.forEach((rw) => {
+        model.rowHt[row] = Math.max(6, rw.y1 - rw.y0);
+        rw.cells.forEach((cell, c) => {
+          if (!cell) return;
+          put(row, c, { style: { ...styleOf(cell), border: cell.border } }, cell.text ? typedValue(cell.text, opts.fmt) : undefined);
+        });
+        row++;
+      });
+      cursor = o.y1;
+    } else {
+      if (!opts.includeText) continue;
+      const next = objs[k + 1];
+      model.rowHt[row] = Math.max(o.y1 - o.y0 + 2, next && next.y0 - o.y0 < 30 ? next.y0 - o.y0 : 0);
+      put(row, 0, { style: { ...styleOf(o.cell), border: null } }, { t: "s", v: o.cell.text });
+      row++; cursor = o.y1;
     }
-  });
-  return out;
+  }
+  model.nRows = row; model.nCols = model.colW.length;
+  return model;
+}
+
+/* ---------- Generador de .xlsx propio (con estilos) ---------- */
+const XE = (s) => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function colName(c) { let s = ""; c++; while (c) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = (c - 1 - m) / 26; } return s; }
+class StyleBook {
+  constructor() {
+    this.fonts = ['<font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>']; this.fontIdx = new Map();
+    this.fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>']; this.fillIdx = new Map();
+    this.borders = ["<border><left/><right/><top/><bottom/><diagonal/></border>"]; this.borderIdx = new Map();
+    this.numFmts = []; this.numFmtIdx = new Map();
+    this.xfs = ['<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>']; this.xfIdx = new Map();
+  }
+  idx(map, list, key, xml) { if (!map.has(key)) { map.set(key, list.length); list.push(xml); } return map.get(key); }
+  font(f) {
+    if (!f) return 0;
+    const key = JSON.stringify(f);
+    return this.idx(this.fontIdx, this.fonts, key, `<font>${f.bold ? "<b/>" : ""}${f.italic ? "<i/>" : ""}<sz val="${f.size}"/><color rgb="FF${f.color || "000000"}"/><name val="${XE(f.name)}"/></font>`);
+  }
+  fill(c) { return c ? this.idx(this.fillIdx, this.fills, c, `<fill><patternFill patternType="solid"><fgColor rgb="FF${c}"/><bgColor indexed="64"/></patternFill></fill>`) : 0; }
+  border(b) {
+    if (!b || !(b.top || b.bottom || b.left || b.right)) return 0;
+    const side = (n, s) => (s ? `<${n} style="${s.style}"><color rgb="FF${s.color}"/></${n}>` : `<${n}/>`);
+    const key = JSON.stringify(b);
+    return this.idx(this.borderIdx, this.borders, key, `<border>${side("left", b.left)}${side("right", b.right)}${side("top", b.top)}${side("bottom", b.bottom)}<diagonal/></border>`);
+  }
+  numFmt(z) {
+    if (!z) return 0;
+    const builtin = { "0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4, "0%": 9, "0.00%": 10 };
+    if (builtin[z]) return builtin[z];
+    return this.idx(this.numFmtIdx, this.numFmts, z, z) + 164;
+  }
+  xf(st, z) {
+    const fo = this.font(st && st.font), fi = this.fill(st && st.fill), bo = this.border(st && st.border), nf = this.numFmt(z);
+    const al = st && (st.h || st.v || st.wrap) ? `<alignment${st.h ? ` horizontal="${st.h}"` : ""}${st.v ? ` vertical="${st.v}"` : ""}${st.wrap ? ' wrapText="1"' : ""}/>` : "";
+    const key = [fo, fi, bo, nf, al].join("|");
+    return this.idx(this.xfIdx, this.xfs, key, `<xf numFmtId="${nf}" fontId="${fo}" fillId="${fi}" borderId="${bo}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">${al}</xf>`);
+  }
+  xml() {
+    const nf = this.numFmts.length ? `<numFmts count="${this.numFmts.length}">${this.numFmts.map((z, i) => `<numFmt numFmtId="${164 + i}" formatCode="${XE(z)}"/>`).join("")}</numFmts>` : "";
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${nf}<fonts count="${this.fonts.length}">${this.fonts.join("")}</fonts><fills count="${this.fills.length}">${this.fills.join("")}</fills><borders count="${this.borders.length}">${this.borders.join("")}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${this.xfs.length}">${this.xfs.join("")}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+  }
+}
+function sheetXml(model, sb, gridlines) {
+  const wch = (pt) => Math.max(0.6, Math.round(((pt * 96 / 72) - 5) / 7 * 100) / 100);
+  const cols = model.colW.length ? `<cols>${model.colW.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${wch(w)}" customWidth="1"/>`).join("")}</cols>` : "";
+  const rows = [];
+  const byRow = new Map();
+  for (const [k, v] of model.cells) { const [r, c] = k.split(",").map(Number); if (!byRow.has(r)) byRow.set(r, []); byRow.get(r).push([c, v]); }
+  const nRows = Math.max(model.nRows || 0, ...[...byRow.keys()].map(r => r + 1), 0);
+  for (let r = 0; r < nRows; r++) {
+    const ht = model.rowHt[r]; const cells = (byRow.get(r) || []).sort((a, b) => a[0] - b[0]);
+    const htAttr = ht ? ` ht="${Math.min(409, Math.max(3, Math.round(ht * 4) / 4))}" customHeight="1"` : "";
+    const cx = cells.map(([c, v]) => {
+      const ref = colName(c) + (r + 1);
+      const val = v.val; const s = sb.xf(v.style, val && val.t === "n" ? val.z : null);
+      if (!val || val.v === "" || val.v == null) return `<c r="${ref}" s="${s}"/>`;
+      if (val.t === "n") return `<c r="${ref}" s="${s}"><v>${val.v}</v></c>`;
+      return `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${XE(val.v)}</t></is></c>`;
+    }).join("");
+    rows.push(`<row r="${r + 1}"${htAttr}>${cx}</row>`);
+  }
+  const merges = model.merges.length ? `<mergeCells count="${model.merges.length}">${model.merges.map(([r0, c0, r1, c1]) => `<mergeCell ref="${colName(c0)}${r0 + 1}:${colName(c1)}${r1 + 1}"/>`).join("")}</mergeCells>` : "";
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"${gridlines ? "" : ' showGridLines="0"'}/></sheetViews><sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${rows.join("")}</sheetData>${merges}<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/><pageSetup paperSize="9" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+}
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+async function deflateRaw(b) { const s = new Blob([b]).stream().pipeThrough(new CompressionStream("deflate-raw")); return new Uint8Array(await new Response(s).arrayBuffer()); }
+async function makeZip(files) {
+  const enc = new TextEncoder(); const parts = []; const central = []; let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name); const data = typeof f.data === "string" ? enc.encode(f.data) : f.data;
+    const comp = await deflateRaw(data); const crc = crc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 8, true);
+    h.setUint16(10, 0, true); h.setUint16(12, 0x21, true); h.setUint32(14, crc, true); h.setUint32(18, comp.length, true);
+    h.setUint32(22, data.length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+    parts.push(new Uint8Array(h.buffer), name, comp);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 8, true);
+    c.setUint16(12, 0, true); c.setUint16(14, 0x21, true); c.setUint32(16, crc, true); c.setUint32(20, comp.length, true); c.setUint32(24, data.length, true);
+    c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+    central.push(new Uint8Array(c.buffer), name);
+    offset += 30 + name.length + comp.length;
+  }
+  const cdSize = central.reduce((n, p) => n + p.length, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, cdSize, true); e.setUint32(16, offset, true);
+  const blob = new Blob([...parts, ...central, new Uint8Array(e.buffer)]);
+  return new Uint8Array(await blob.arrayBuffer());
+}
+async function writeXlsx(sheets, gridlines) {
+  const sb = new StyleBook();
+  const used = new Set();
+  const names = sheets.map(s => { let n = s.name.replace(/[\\\/?*\[\]:]/g, " ").slice(0, 31) || "Hoja"; let k = 2; const b = n; while (used.has(n.toLowerCase())) n = (b.slice(0, 28) + " " + k++); used.add(n.toLowerCase()); return n; });
+  const sheetFiles = sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s.model, sb, gridlines) }));
+  const files = [
+    { name: "[Content_Types].xml", data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>` },
+    { name: "_rels/.rels", data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+    { name: "xl/workbook.xml", data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>${names.map((n, i) => `<sheet name="${XE(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>` },
+    { name: "xl/_rels/workbook.xml.rels", data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+    ...sheetFiles,
+  ];
+  files.push({ name: "xl/styles.xml", data: sb.xml() }); // al final: los estilos se registran al generar las hojas
+  return makeZip(files);
 }
 
 async function toXlsx(result, opts) {
-  const XLSX = await getXLSX();
   const fmt = opts.num === "auto" ? detectNumFormat(result.pages) : opts.num;
-  const rows = flattenRows(result.pages, opts.includeText);
-  const groups = new Map();
-  for (const r of rows) {
-    let key;
-    if (opts.layout === "page") key = "Página " + (r.page + 1);
-    else if (opts.layout === "table") { if (r.kind !== "table") continue; key = "Tabla " + r.table; }
-    else key = "Datos";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(r);
+  const sheets = [];
+  const mo = { fmt, includeText: opts.includeText };
+  if (opts.layout === "page") result.pages.forEach((p, i) => sheets.push({ name: "Página " + (i + 1), model: buildSheetModel(p.objs, mo) }));
+  else if (opts.layout === "table") {
+    let n = 0;
+    for (const p of result.pages) for (const o of p.objs) if (o.kind !== "text") sheets.push({ name: "Tabla " + (++n), model: buildSheetModel([o], mo) });
+  } else {
+    // todo en una hoja: se apilan las páginas
+    const all = []; let off = 0;
+    for (const p of result.pages) {
+      for (const o of p.objs) all.push(shiftObj(o, off));
+      off += p.height + 20;
+    }
+    sheets.push({ name: "Datos", model: buildSheetModel(all, mo) });
   }
-  // quitar filas en blanco al principio/final de cada grupo
-  for (const [k, g] of groups) {
-    while (g.length && g[0].kind === "blank") g.shift();
-    while (g.length && g[g.length - 1].kind === "blank") g.pop();
-  }
-  const wb = XLSX.utils.book_new();
-  if (!groups.size || [...groups.values()].every(g => !g.length)) groups.set("Datos", [{ cells: ["No se encontró texto en el PDF."], kind: "text" }]);
-  const previews = [];
-  for (const [name, g] of groups) {
-    if (!g.length) continue;
-    const ws = {}; let maxC = 0; const widths = [];
-    g.forEach((r, R) => {
-      r.cells.forEach((v, C) => {
-        if (v == null || v === "") return;
-        const cell = r.kind === "table" ? typedCell(v, fmt) : { t: "s", v };
-        ws[XLSX.utils.encode_cell({ r: R, c: C })] = cell;
-        if (r.kind === "table") widths[C] = Math.max(widths[C] || 0, Math.min(50, String(v).length));
-        maxC = Math.max(maxC, C);
-      });
-    });
-    ws["!ref"] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(0, g.length - 1), c: maxC } });
-    ws["!cols"] = Array.from({ length: maxC + 1 }, (_, c) => ({ wch: Math.max(8, (widths[c] || 8) + 2) }));
-    XLSX.utils.book_append_sheet(wb, ws, name.slice(0, 31));
-    if (previews.length < 1) previews.push({ name, rows: g.slice(0, 60), fmt });
-  }
-  const out = XLSX.write(wb, { type: "array", bookType: "xlsx", compression: true });
-  return { bytes: new Uint8Array(out), previews, fmt, sheets: wb.SheetNames.length, rows: rows.filter(r => r.kind === "table").length };
+  if (!sheets.length || sheets.every(s => !s.model.cells.size)) sheets.splice(0, sheets.length, { name: "Datos", model: { cells: new Map([["0,0", { val: { t: "s", v: "No se encontraron tablas ni texto en el PDF." } }]]), merges: [], rowHt: [], colW: [], nRows: 1 } });
+  const bytes = await writeXlsx(sheets, opts.gridlines);
+  const tableRows = result.pages.reduce((n, p) => n + p.objs.reduce((m, o) => m + (o.kind === "grid" ? o.ys.length - 1 : o.kind === "rows" ? o.rows.length : 0), 0), 0);
+  return { bytes, sheets: sheets.length, preview: sheets[0], fmt, rows: tableRows };
+}
+function shiftObj(o, dy) {
+  if (!dy) return o;
+  const c = { ...o, y0: o.y0 + dy, y1: o.y1 + dy };
+  if (o.kind === "grid") { c.ys = o.ys.map(y => y + dy); c.cells = o.cells.map(x => ({ ...x, y0: x.y0 + dy, y1: x.y1 + dy })); }
+  if (o.kind === "rows") c.rows = o.rows.map(r => ({ ...r, y0: r.y0 + dy, y1: r.y1 + dy }));
+  return c;
 }
 
 function toCsv(result, opts) {
   const fmt = detectNumFormat(result.pages);
-  const rows = flattenRows(result.pages, opts.includeText).filter(r => r.kind !== "blank");
+  const rows = [];
+  for (const p of result.pages) for (const o of p.objs) {
+    if (o.kind === "text") { if (opts.includeText) rows.push({ cells: [o.cell.text], kind: "text" }); continue; }
+    for (const r of rowTexts(o)) if (r.some(Boolean)) rows.push({ cells: r.map(v => v.replace(/\n/g, " ")), kind: "table" });
+  }
   const sep = opts.sep;
   const maxC = rows.reduce((m, r) => Math.max(m, r.cells.length), 1);
   const esc = (v) => {
     v = v == null ? "" : String(v);
-    if (opts.norm && v) { const n = parseNumber(v, fmt); if (n) v = String(+(n.v * (n.pct ? 100 : 1)).toFixed(10)).replace(/\.?0+$/, m => m.includes(".") ? "" : m); }
+    if (opts.norm && v) { const n = parseNumber(v, fmt); if (n) v = String(Math.round(n.v * (n.pct ? 100 : 1) * 1e10) / 1e10); }
     return /["\n\r]/.test(v) || v.includes(sep) || /^\s|\s$/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   };
   const lines = rows.map(r => { const c = [...r.cells]; while (c.length < maxC && r.kind === "table") c.push(""); return c.map(esc).join(sep); });
   const text = "﻿" + lines.join("\r\n") + "\r\n";
-  return { bytes: new TextEncoder().encode(text), previews: [{ name: "CSV", rows: rows.slice(0, 60), fmt: "text" }], rows: rows.length };
+  return { bytes: new TextEncoder().encode(text), rowsPreview: rows.slice(0, 60), rows: rows.length };
+}
+
+/* Vista previa HTML de una hoja con su formato */
+function previewModel(model) {
+  const wrap = document.createElement("div"); wrap.className = "preview";
+  const tb = document.createElement("table"); tb.className = "styled";
+  const nR = Math.min(model.nRows || 0, 80), nC = model.nCols || model.colW.length || 1;
+  const covered = new Set(); const span = new Map();
+  for (const [r0, c0, r1, c1] of model.merges) { span.set(r0 + "," + c0, [r1 - r0 + 1, c1 - c0 + 1]); for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) if (r !== r0 || c !== c0) covered.add(r + "," + c); }
+  const cg = document.createElement("colgroup");
+  for (let c = 0; c < nC; c++) { const col = document.createElement("col"); col.style.width = Math.round((model.colW[c] || 50) * 1.33) + "px"; cg.appendChild(col); }
+  tb.appendChild(cg);
+  tb.style.width = Math.round(model.colW.slice(0, nC).reduce((a, w) => a + (w || 50) * 1.33, 0)) + "px";
+  const bcss = (b) => (b ? `${b.style === "thick" ? 3 : b.style === "medium" ? 2 : 1}px solid #${b.color}` : "");
+  for (let r = 0; r < nR; r++) {
+    const tr = document.createElement("tr"); tr.style.height = Math.round((model.rowHt[r] || 15) * 1.33) + "px";
+    for (let c = 0; c < nC; c++) {
+      const key = r + "," + c; if (covered.has(key)) continue;
+      const td = document.createElement("td"); const cell = model.cells.get(key);
+      const sp = span.get(key); if (sp) { td.rowSpan = sp[0]; td.colSpan = sp[1]; }
+      if (cell) {
+        const st = cell.style || {};
+        if (cell.val) td.textContent = cell.val.v === undefined ? "" : (cell.val.t === "n" && cell.val.z && cell.val.z.includes("yy") ? cell.val.orig || formatSerial(cell.val.v) : (cell.val.t === "n" ? fmtNum(cell.val) : cell.val.v));
+        if (st.font) { td.style.fontFamily = `"${st.font.name}", sans-serif`; td.style.fontSize = (st.font.size * 1.33) + "px"; if (st.font.bold) td.style.fontWeight = "bold"; if (st.font.italic) td.style.fontStyle = "italic"; td.style.color = "#" + (st.font.color || "000000"); }
+        if (st.fill) td.style.background = "#" + st.fill;
+        if (st.h) td.style.textAlign = st.h;
+        td.style.verticalAlign = st.v === "center" ? "middle" : (st.v || "bottom");
+        if (st.wrap) td.style.whiteSpace = "pre-wrap";
+        else if (!st.h || st.h === "left") td.style.overflow = "visible";
+        const b = st.border || {};
+        const sp2 = sp || [1, 1];
+        // en celdas combinadas, el borde inferior/derecho está en la última celda del rango
+        const last = (dr, dc) => (model.cells.get((r + dr) + "," + (c + dc)) || {}).style?.border || {};
+        td.style.borderTop = bcss(b.top); td.style.borderLeft = bcss(b.left);
+        td.style.borderBottom = bcss(last(sp2[0] - 1, 0).bottom || b.bottom); td.style.borderRight = bcss(last(0, sp2[1] - 1).right || b.right);
+      }
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  wrap.appendChild(tb); return wrap;
+}
+function formatSerial(v) { const d = new Date(Date.UTC(1899, 11, 30) + v * 86400000); return `${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${d.getUTCFullYear()}`; }
+function fmtNum(val) {
+  const z = val.z || ""; const pct = z.includes("%"); const dec = (/\.(0+)/.exec(z) || ["", ""])[1].length;
+  const s = (pct ? val.v * 100 : val.v).toLocaleString("es-AR", { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: z.includes("#,##") });
+  const cur = /^"([^"]*)"/.exec(z);
+  return (cur ? cur[1] : "") + s + (pct ? "%" : "");
+}
+function previewRows(rows) {
+  const wrap = document.createElement("div"); wrap.className = "preview";
+  const tb = document.createElement("table");
+  for (const r of rows) {
+    const tr = document.createElement("tr"); if (r.kind === "text") tr.className = "t";
+    for (const v of r.cells) { const td = document.createElement("td"); td.textContent = v; if (r.kind === "table" && v && (looksNumeric(v) || looksDate(v))) td.className = "n"; tr.appendChild(td); }
+    tb.appendChild(tr);
+  }
+  wrap.appendChild(tb); return wrap;
 }
 
 /* ---------- Interfaz ---------- */
 const TABS = {
   ocr: { title: "OCR: convertir PDFs escaneados en texto seleccionable", desc: "Elegí uno o más PDFs escaneados. Vas a obtener el mismo PDF, con la misma apariencia, pero con el texto seleccionable y buscable (Ctrl+F)." },
   compress: { title: "Achicar PDFs pesados para que impriman rápido", desc: "Reconvierte cada página en una imagen optimizada. Ideal para escaneos enormes o PDFs que la impresora tarda mucho en procesar." },
-  xlsx: { title: "PDF a Excel (.xlsx)", desc: "Detecta tablas, columnas y renglones y los pasa a celdas separadas. Los importes y fechas quedan como números y fechas de Excel." },
+  xlsx: { title: "PDF a Excel (.xlsx)", desc: "Reproduce cada tabla del PDF en Excel: mismas filas y columnas, celdas combinadas, bordes, colores de fondo, tipografía, tamaño, negrita, color del texto y alineación. Los importes y fechas quedan como números y fechas reales." },
   csv: { title: "PDF a CSV", desc: "Pasa los datos a renglones con columnas separadas, listo para importar en Excel, LibreOffice u otros sistemas." },
 };
 let current = "ocr"; let files = []; let busy = false; let cancelFlag = false;
@@ -855,22 +1400,6 @@ function addResult(ok, html, blob, filename, preview) {
   $("#results").prepend(d);
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
-function previewTable(p) {
-  const wrap = document.createElement("div"); wrap.className = "preview";
-  const tb = document.createElement("table");
-  for (const r of p.rows) {
-    const tr = document.createElement("tr"); if (r.kind === "text") tr.className = "t";
-    if (r.kind === "blank") { tr.innerHTML = "<td>&nbsp;</td>"; tb.appendChild(tr); continue; }
-    for (const v of r.cells) {
-      const td = document.createElement("td"); td.textContent = v;
-      if (r.kind === "table" && v && (looksNumeric(v) || looksDate(v))) td.className = "n";
-      tr.appendChild(td);
-    }
-    tb.appendChild(tr);
-  }
-  wrap.appendChild(tb); return wrap;
-}
-
 async function run() {
   if (busy || !files.length) return;
   busy = true; cancelFlag = false; $("#go").disabled = true; $("#cancel").classList.remove("hidden");
@@ -900,12 +1429,12 @@ async function run() {
         const opts = { gap: +$("#x-gap").value, merge: $("#x-merge").checked, dedupe: $("#x-dedupe").checked };
         const ext = await extractTables(f, ui2, opts);
         ui2.status("Armando la planilla…");
-        const r = await toXlsx(ext, { layout: $("#x-layout").value, num: $("#x-num").value, includeText: $("#x-text").checked });
-        const note = `${r.rows} renglones de tabla en ${r.sheets} hoja(s)` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") +
+        const r = await toXlsx(ext, { layout: $("#x-layout").value, num: $("#x-num").value, includeText: $("#x-text").checked, gridlines: $("#x-grid").checked });
+        const note = `${ext.gridCount} tabla(s) con cuadrícula detectada(s) · ${r.rows} renglones de tabla en ${r.sheets} hoja(s)` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") +
           (($("#x-num").value === "auto") ? ` · números detectados como ${r.fmt === "es" ? "1.234,56" : "1,234.56"}` : "");
-        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa (${esc(r.previews[0]?.name || "")}, primeros renglones):</div>`,
+        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa de «${esc(r.preview.name)}» tal como queda en Excel:</div>`,
           new Blob([r.bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), baseName(f.name) + ".xlsx",
-          r.previews[0] ? previewTable(r.previews[0]) : null);
+          previewModel(r.preview.model));
       } else {
         const opts = { gap: +$("#c-gap").value, merge: $("#c-merge").checked, dedupe: $("#c-dedupe").checked };
         const ext = await extractTables(f, ui2, opts);
@@ -913,7 +1442,7 @@ async function run() {
         const r = toCsv(ext, { sep: sepv === "tab" ? "\t" : sepv, includeText: $("#c-text").checked, norm: $("#c-num").value === "norm" });
         const note = `${r.rows} renglones` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "");
         addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa:</div>`,
-          new Blob([r.bytes], { type: "text/csv;charset=utf-8" }), baseName(f.name) + ".csv", previewTable(r.previews[0]));
+          new Blob([r.bytes], { type: "text/csv;charset=utf-8" }), baseName(f.name) + ".csv", previewRows(r.rowsPreview));
       }
     } catch (e) {
       console.error(e);
@@ -940,7 +1469,7 @@ $("#cancel").addEventListener("click", () => { cancelFlag = true; $("#status").t
 setTab("ocr");
 if (typeof DecompressionStream === "undefined") alert("Este navegador es muy antiguo. Actualizá Firefox para usar la herramienta.");
 // Para pruebas automáticas
-window.__pdftool = { openPdf, renderPage, itemsFromPage, getPdfjs, processPdfImages, extractTables, toXlsx, toCsv, getOcr, setTab, addFiles, run };
+window.__pdftool = { detectRules, eraseRules, scaleCanvas, cloneCanvas, despeckle, ocrCanvas, getOcr, extractTables, toXlsx, buildSheetModel, openPdf, renderPage, itemsFromPage, getPdfjs, processPdfImages, extractTables, toXlsx, toCsv, getOcr, setTab, addFiles, run };
 </script>
 </body>
 </html>
