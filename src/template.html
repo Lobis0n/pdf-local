@@ -260,12 +260,77 @@ async function getOcr(onStatus) {
   _ocr = { scheduler, n };
   return _ocr;
 }
-async function ocrCanvas(canvas, dpi, { pdf = false, blocks = false } = {}) {
+async function ocrCanvas(canvas, dpi, { pdf = false, blocks = false, psm = null, whitelist = null } = {}) {
   const { scheduler } = await getOcr(() => {});
-  const r = await scheduler.addJob("recognize", canvas,
-    { user_defined_dpi: String(dpi), pdfTitle: "OCR", pdfTextOnly: true },
-    { text: true, pdf, blocks });
+  const params = { user_defined_dpi: String(dpi), pdfTitle: "OCR", pdfTextOnly: true };
+  if (psm) params.tessedit_pageseg_mode = String(psm);
+  if (whitelist) params.tessedit_char_whitelist = whitelist;
+  const r = await scheduler.addJob("recognize", canvas, params, { text: true, pdf, blocks });
   return r.data;
+}
+/* Empareja el fondo: corrige iluminación despareja, papel amarillento o sombras del escaneo.
+   Devuelve la imagen en escala de grises, con el papel blanco y el texto con buen contraste. */
+function normalizeBg(canvas) {
+  const W = canvas.width, H = canvas.height; const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const img = ctx.getImageData(0, 0, W, H); const d = img.data;
+  const S = 24, w = Math.ceil(W / S), h = Math.ceil(H / S);
+  const L = new Uint8Array(W * H);
+  for (let i = 0, j = 0; j < L.length; i += 4, j++) L[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+  // fondo de cada bloque: percentil alto de luminancia
+  let bg = new Float32Array(w * h); const hist = new Uint32Array(256);
+  for (let by = 0; by < h; by++) for (let bx = 0; bx < w; bx++) {
+    hist.fill(0); let n = 0;
+    for (let y = by * S; y < Math.min(H, by * S + S); y += 2) for (let x = bx * S; x < Math.min(W, bx * S + S); x += 2) { hist[L[y * W + x]]++; n++; }
+    let k = 255, acc = 0; const lim = n * 0.1; while (k > 0 && acc + hist[k] < lim) { acc += hist[k]; k--; }
+    bg[by * w + bx] = k;
+  }
+  // dilatar (máximo 5x5 bloques) y suavizar: así las zonas con mucho texto toman el fondo de alrededor
+  const dil = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let m = 0; for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < h && xx >= 0 && xx < w) m = Math.max(m, bg[yy * w + xx]); } dil[y * w + x] = m; }
+  bg = dil;
+  for (let y = 0; y < H; y++) {
+    const fy = Math.min(h - 1.001, Math.max(0, y / S - 0.5)), y0 = Math.floor(fy), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.min(w - 1.001, Math.max(0, x / S - 0.5)), x0 = Math.floor(fx), tx = fx - x0;
+      const y1 = Math.min(h - 1, y0 + 1), x1 = Math.min(w - 1, x0 + 1);
+      const b = (bg[y0 * w + x0] * (1 - tx) + bg[y0 * w + x1] * tx) * (1 - ty) + (bg[y1 * w + x0] * (1 - tx) + bg[y1 * w + x1] * tx) * ty;
+      const j = y * W + x; let v = b > 40 ? (L[j] * 255) / b : L[j];
+      v = v >= 250 ? 255 : v; const i = j * 4; d[i] = d[i + 1] = d[i + 2] = v > 255 ? 255 : v;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+/* Mide la inclinación del escaneo (en grados) buscando el ángulo en que los renglones quedan más horizontales */
+function skewAngle(canvas) {
+  const sc = Math.min(1, 900 / canvas.width); const c = scaleCanvas(canvas, sc);
+  const W = c.width, H = c.height; const d = c.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const xs = [], ys = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; if ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8 < 140) { xs.push(x); ys.push(y); } }
+  if (xs.length < 500) return 0;
+  const step = Math.max(1, Math.floor(xs.length / 60000));
+  const score = (deg) => {
+    const t = Math.tan(deg * Math.PI / 180); const hist = new Float32Array(H + W + 2); const off = W;
+    for (let k = 0; k < xs.length; k += step) { const r = Math.round(ys[k] + xs[k] * t) + off; if (r >= 0 && r < hist.length) hist[r]++; }
+    let s = 0; for (let i = 0; i < hist.length; i++) s += hist[i] * hist[i]; return s;
+  };
+  let best = 0, bs = -1;
+  for (let a = -5; a <= 5.0001; a += 0.2) { const s = score(a); if (s > bs) { bs = s; best = a; } }
+  const base = best;
+  for (let a = base - 0.2; a <= base + 0.2001; a += 0.02) { const s = score(a); if (s > bs) { bs = s; best = a; } }
+  return Math.abs(best) < 0.08 ? 0 : best;
+}
+function rotateDeg(src, deg) {
+  if (!deg) return src;
+  const c = document.createElement("canvas"); c.width = src.width; c.height = src.height;
+  const sctx = src.getContext("2d", { willReadFrequently: true });
+  // color del papel: mediana de los bordes de la imagen
+  const samp = []; for (let k = 0; k < 200; k++) { const t = k / 200; for (const [x, y] of [[t * (src.width - 1), 3], [t * (src.width - 1), src.height - 4], [3, t * (src.height - 1)], [src.width - 4, t * (src.height - 1)]]) { const p = sctx.getImageData(Math.round(x), Math.round(y), 1, 1).data; samp.push([p[0], p[1], p[2], p[0] + p[1] + p[2]]); } }
+  samp.sort((a, b) => a[3] - b[3]); const m = samp[samp.length >> 1];
+  const ctx = c.getContext("2d"); ctx.fillStyle = `rgb(${m[0]},${m[1]},${m[2]})`; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.translate(c.width / 2, c.height / 2); ctx.rotate(deg * Math.PI / 180); ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  return c;
 }
 function rotateCanvas(src, k) { // k = giros de 90° en sentido horario
   if (!k) return src;
@@ -487,7 +552,9 @@ async function itemsFromPage(page, pdfjs) {
   const fontCache = {};
   const out = [];
   for (const it of tc.items) {
-    if (!it.str || !it.str.trim()) continue;
+    // caracteres de control, de uso privado (íconos, casillas) o irreconocibles: no son texto
+    const str = (it.str || "").replace(/[\u0000-\u001f\u007f-\u009f\ue000-\uf8ff\ufffd]/g, "");
+    if (!str.trim()) continue;
     const t = pdfjs.Util.transform(vp.transform, it.transform);
     const fh = Math.hypot(t[2], t[3]) || Math.hypot(t[0], t[1]) || 10;
     const ang = Math.atan2(t[1], t[0]);
@@ -498,20 +565,22 @@ async function itemsFromPage(page, pdfjs) {
     }
     const st = { ...fontCache[it.fontName], size: Math.round(fh * 2) / 2 };
     const w = it.width * vp.scale || fh * it.str.length * 0.5;
-    splitItem(it.str.replace(/\s/g, " "), t[4], w, fh, t[5] - fh * 0.8, t[5] + fh * 0.2, st, out);
+    splitItem(str.replace(/\s/g, " "), t[4], w, fh, t[5] - fh * 0.8, t[5] + fh * 0.2, st, out);
   }
   return { items: out, width: vp.width, height: vp.height };
 }
+// tamaño de letra a partir del alto de la palabra (mayúsculas y dígitos ≈ 0,74 del cuerpo)
+function ocrSize(bb, k, fallback) { const h = (bb.y1 - bb.y0) / k; const s = Math.round(h / 0.8 * 2) / 2; return s >= 5 && s <= 72 ? s : fallback; }
 function itemsFromOcr(data, dpiScale) {
   const out = [];
   for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
     const lh = (l.bbox.y1 - l.bbox.y0) / dpiScale;
     const size = Math.max(6, Math.round(lh * 0.95 * 2) / 2);
     for (const w of l.words || []) {
-      if (!w.text || !w.text.trim()) continue;
+      const txt = cleanWord(w.text, w.confidence); if (!txt) continue;
       const bb = w.bbox;
-      out.push({ x0: bb.x0 / dpiScale, x1: bb.x1 / dpiScale, top: bb.y0 / dpiScale, bottom: bb.y1 / dpiScale, h: Math.max(lh, (bb.y1 - bb.y0) / dpiScale) * 1.1, text: w.text.trim(), ocr: true,
-        style: { name: "Arial", bold: !!w.is_bold, italic: !!w.is_italic, size } });
+      out.push({ x0: bb.x0 / dpiScale, x1: bb.x1 / dpiScale, top: bb.y0 / dpiScale, bottom: bb.y1 / dpiScale, h: Math.max(lh, (bb.y1 - bb.y0) / dpiScale) * 1.1, text: txt, ocr: true, conf: w.confidence,
+        style: { name: "Arial", bold: !!w.is_bold, italic: !!w.is_italic, size: ocrSize(bb, dpiScale, size) } });
     }
   }
   return out;
@@ -657,8 +726,12 @@ function eraseRules(canvas, R, f) {
     const fill = regionColor(R, T.xs[c] + 2, T.ys[r] + 2, T.xs[c + 1] - 2, T.ys[r + 1] - 2);
     const lum = parseInt(fill.slice(0, 2), 16) * 0.3 + parseInt(fill.slice(2, 4), 16) * 0.59 + parseInt(fill.slice(4, 6), 16) * 0.11;
     if (lum >= 110) continue;
-    for (let y = Math.max(0, Math.floor(T.ys[r] * f)); y < Math.ceil(T.ys[r + 1] * f) && y < H; y++)
-      for (let x = Math.max(0, Math.floor(T.xs[c] * f)); x < Math.ceil(T.xs[c + 1] * f) && x < W; x++) { const j = y * W + x; if (done[j]) continue; done[j] = 1; const i = j * 4; const v = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8); d[i] = d[i + 1] = d[i + 2] = v; }
+    const ya = Math.max(0, Math.floor(T.ys[r] * f)), yb = Math.min(H, Math.ceil(T.ys[r + 1] * f)), xa = Math.max(0, Math.floor(T.xs[c] * f)), xb = Math.min(W, Math.ceil(T.xs[c + 1] * f));
+    // estira el contraste: el fondo invertido (percentil 75 de la celda) queda blanco
+    const smp = []; for (let y = ya; y < yb; y += 3) for (let x = xa; x < xb; x += 3) { const i = (y * W + x) * 4; smp.push(255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8)); }
+    smp.sort((a, b) => a - b); const k = 255 / Math.max(60, smp[Math.floor(smp.length * 0.75)] || 255);
+    for (let y = ya; y < yb; y++)
+      for (let x = xa; x < xb; x++) { const j = y * W + x; if (done[j]) continue; done[j] = 1; const i = j * 4; const v = Math.min(255, Math.round((255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8)) * k)); d[i] = d[i + 1] = d[i + 2] = v; }
   }
   // 2) se borran las líneas, pintándolas con el color más claro de sus dos lados
   const inT = (x, y) => tables.some(t => x >= t.x0 - 4 && x <= t.x1 + 4 && y >= t.y0 - 4 && y <= t.y1 + 4);
@@ -684,6 +757,25 @@ function snapColor(hex, strong) {
   if (r > wl && g > wl && b > wl && Math.max(r, g, b) - Math.min(r, g, b) < (strong ? 40 : 10)) return "FFFFFF";
   return hex;
 }
+/* Color del papel en cada zona de la página (escaneos con luz despareja): percentil alto de luminancia
+   por bloque y luego el máximo de los vecinos, para que un fondo de tabla grande no se tome como papel */
+function paperMap(R) {
+  const { data, W, H, s } = R; const bs = Math.round(48 * s), w = Math.ceil(W / bs), h = Math.ceil(H / bs);
+  const raw = new Array(w * h), lum = new Float32Array(w * h);
+  for (let by = 0; by < h; by++) for (let bx = 0; bx < w; bx++) {
+    const px = [];
+    for (let y = by * bs; y < Math.min(H, by * bs + bs); y += 3) for (let x = bx * bs; x < Math.min(W, bx * bs + bs); x += 3) { const i = (y * W + x) * 4; px.push([data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11, data[i], data[i + 1], data[i + 2]]); }
+    px.sort((a, b) => a[0] - b[0]); const q = px[Math.floor(px.length * 0.9)] || [255, 255, 255, 255];
+    raw[by * w + bx] = q.slice(1); lum[by * w + bx] = q[0];
+  }
+  const c = new Array(w * h);
+  for (let by = 0; by < h; by++) for (let bx = 0; bx < w; bx++) {
+    let best = by * w + bx;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = by + dy, xx = bx + dx; if (yy < 0 || xx < 0 || yy >= h || xx >= w) continue; if (lum[yy * w + xx] > lum[best]) best = yy * w + xx; }
+    c[by * w + bx] = raw[best];
+  }
+  return { bs, w, h, c };
+}
 /* Color predominante en un rectángulo (en puntos) */
 function regionColor(R, x0, y0, x1, y1) {
   const { data, W, H, s } = R; const cnt = new Map(); let best = null, bn = 0;
@@ -693,7 +785,10 @@ function regionColor(R, x0, y0, x1, y1) {
     const i = (y * W + x) * 4; const key = ((data[i] >> 3) << 10) | ((data[i + 1] >> 3) << 5) | (data[i + 2] >> 3);
     const n = (cnt.get(key) || 0) + 1; cnt.set(key, n); if (n > bn) { bn = n; best = i; }
   }
-  return best == null ? "FFFFFF" : snapColor(rgbHex([data[best], data[best + 1], data[best + 2]]));
+  if (best == null) return "FFFFFF";
+  if (R.paperMap) { const M = R.paperMap; const bx = Math.min(M.w - 1, Math.floor((px0 + px1) / 2 / M.bs)), by = Math.min(M.h - 1, Math.floor((py0 + py1) / 2 / M.bs)); R = { ...R, paper: M.c[by * M.w + bx] }; }
+  if (R.paper) { const p = R.paper; if (Math.abs(data[best] - p[0]) + Math.abs(data[best + 1] - p[1]) + Math.abs(data[best + 2] - p[2]) < 40) return "FFFFFF"; }
+  return snapColor(rgbHex([data[best], data[best + 1], data[best + 2]]));
 }
 /* Color del texto: píxeles más alejados del fondo dentro del rectángulo de la palabra */
 function textColor(R, it, bgHex) {
@@ -752,23 +847,166 @@ function borderOf(l) {
   return { style: st, color: l.color || "000000" };
 }
 
+function headerSplits(T, inside, xs) {
+  const y0 = T.ys[0], y1 = T.ys[1]; if (y1 === undefined) return [];
+  const its = inside.filter(it => { const cy = (it.top + it.bottom) / 2; return cy > y0 && cy < y1; });
+  const mh = median(its.map(it => it.bottom - it.top)); if (!mh || y1 - y0 < 2.2 * mh) return [];
+  const cands = [];
+  for (let c = 0; c < xs.length - 1; c++) {
+    const iv = its.filter(it => { const cx = (it.x0 + it.x1) / 2; return cx > xs[c] && cx < xs[c + 1]; }).map(it => [it.top, it.bottom]).sort((a, b) => a[0] - b[0]);
+    let cur = null;
+    for (const [a, b] of iv) { if (cur && a - cur[1] >= 0.8) { cands.push((cur[1] + a) / 2); cur = [a, b]; } else cur = cur ? [cur[0], Math.max(cur[1], b)] : [a, b]; }
+  }
+  cands.sort((a, b) => a - b); const out = [];
+  for (let i = 0; i < cands.length;) {
+    let j = i; while (j + 1 < cands.length && cands[j + 1] - cands[i] < 3) j++;
+    const grp = cands.slice(i, j + 1);
+    if (grp.length >= 2) { const Y = median(grp); if (Y - y0 > mh && y1 - Y > mh) out.push(Y); }
+    i = j + 1;
+  }
+  return out;
+}
+/* alineación por columna: se mira si los textos coinciden por la izquierda, el centro o la derecha */
+function alignRowCols(outRows, ncol) {
+  for (let c = 0; c < ncol; c++) {
+    const cs = outRows.map(r => r.cells[c]).filter(x => x && x.items.length);
+    if (cs.length < 2) continue;
+    const spread = (f) => { const v = cs.map(f); return Math.max(...v) - Math.min(...v); };
+    const L = spread(x => Math.min(...x.items.map(i => i.x0))), Rr = spread(x => Math.max(...x.items.map(i => i.x1)));
+    const C = spread(x => (Math.min(...x.items.map(i => i.x0)) + Math.max(...x.items.map(i => i.x1))) / 2);
+    const al = Rr + 0.5 < L && Rr <= C ? "right" : (C + 0.5 < L && C < Rr ? "center" : "left");
+    for (const x of cs) x.h = al;
+  }
+}
+/* ---- Tablas iguales en distintas páginas: se usan las mismas columnas ---- */
+// columnas de la tabla modelo llevadas a la posición de esta tabla (el escaneo puede estar corrido o con otra escala)
+function fitEdges(tpl, x0, x1) { const k = (x1 - x0) / (tpl[tpl.length - 1] - tpl[0] || 1); return tpl.map(x => x0 + (x - tpl[0]) * k); }
+function findTemplate(templates, kind, x0, x1) {
+  const tol = Math.max(8, 0.025 * (x1 - x0));
+  return templates.find(t => t.kind === kind && Math.abs(t.x0 - x0) <= tol && Math.abs(t.x1 - x1) <= tol) || null;
+}
+// mismas decisiones de formato en toda la tabla (y en sus copias de otras páginas): en escaneos
+// el grosor de las líneas, la alineación y el alto de las filas se miden con ruido y variaban de celda en celda
+function harmonizeTable(o, isOcr, page) {
+  const grid = o.kind === "grid";
+  const rowsOf = grid ? null : o.rows;
+  const cells = grid ? o.cells : rowsOf.flatMap(r => r.cells).filter(Boolean);
+  const isHead = grid ? (c) => c.r === 0 : (c) => rowsOf[0] && rowsOf[0].cells.includes(c);
+  const colOf = grid ? (c) => (c.cs === 1 ? c.c : -1) : (c) => rowsOf.find(r => r.cells.includes(c)).cells.indexOf(c);
+  const major = (arr) => { const m = {}; for (const v of arr) if (v != null) m[v] = (m[v] || 0) + 1; return Object.entries(m).sort((a, b) => b[1] - a[1])[0]?.[0]; };
+  const withText = cells.filter(c => c.text);
+  const v = major(withText.map(c => c.v)); if (v) for (const c of withText) c.v = v;
+  for (const head of [true, false]) {
+    const byC = {}; for (const c of withText) if (isHead(c) === head && colOf(c) >= 0) (byC[colOf(c)] ||= []).push(c);
+    for (const cs of Object.values(byC)) { const h = major(cs.map(c => c.h)); if (h) for (const c of cs) c.h = h; }
+  }
+  const tpl = o.tpl && o.tpl.page !== page ? o.tpl : null;
+  if (isOcr) {
+    const bs = cells.flatMap(c => c.border ? Object.values(c.border).filter(Boolean) : []);
+    let st = o.tpl && o.tpl.border; if (!st && bs.length) { st = { style: major(bs.map(b => b.style)), color: major(bs.map(b => b.color)) }; if (o.tpl) o.tpl.border = st; }
+    if (st) for (const c of cells) if (c.border) for (const k of ["top", "bottom", "left", "right"]) if (c.border[k]) c.border[k] = { ...st };
+    if (grid && o.ys.length > 3) {
+      const hs = o.ys.slice(2).map((y, k) => y - o.ys[k + 1]); const m = (tpl && tpl.rowH) || median(hs);
+      if (o.tpl && !o.tpl.rowH) o.tpl.rowH = m;
+      const ys = [o.ys[0], o.ys[1]]; for (const h of hs) ys.push(ys[ys.length - 1] + (Math.abs(h - m) <= 0.2 * m ? m : h));
+      o.ys = ys;
+    }
+  }
+  // mismos anchos de columna que la primera aparición de la tabla
+  if (tpl) {
+    if (grid && tpl.gxs && tpl.gxs.length === o.xs.length) o.xs = tpl.gxs.map(x => x - tpl.gxs[0] + o.xs[0]);
+    if (!grid && tpl.edges && tpl.edges.length === o.edges.length) o.edges = tpl.edges.map(x => x - tpl.edges[0] + o.edges[0]);
+  }
+}
+// en escaneos el tamaño estimado varía de página en página: las tablas iguales usan el de la primera
+function sameSizeAsTemplate(objs) {
+  for (const o of objs) {
+    if (!o.tpl) continue;
+    const cells = o.kind === "grid" ? o.cells : o.rows.flatMap(r => r.cells).filter(Boolean);
+    const sz = median(cells.filter(c => c.style).map(c => c.style.size)); if (!sz) continue;
+    if (!o.tpl.size) o.tpl.size = sz; else for (const c of cells) if (c.style) c.style.size = o.tpl.size;
+  }
+}
+function remapRows(o, tplEdges, R, opts) {
+  const edges = fitEdges(tplEdges, o.edges[0], o.edges[o.edges.length - 1]), n = edges.length - 1;
+  for (const row of o.rows) {
+    const old = row.cells.filter(Boolean); const items = old.flatMap(c => c.items || []);
+    const fill = (old.find(c => c.fill) || {}).fill || null, border = (old.find(c => c.border) || {}).border || { top: null, bottom: null, left: null, right: null };
+    const cells = new Array(n).fill(null);
+    for (let c = 0; c < n; c++) {
+      const its = items.filter(it => { const cx = (it.x0 + it.x1) / 2; return (c === 0 || cx >= edges[c]) && (c === n - 1 || cx < edges[c + 1]); });
+      if (!its.length && !fill && !border.top && !border.bottom) continue;
+      const cell = { x0: edges[c], x1: edges[c + 1], y0: row.y0, y1: row.y1, items: its };
+      finishCell(cell, R, fill || "FFFFFF", opts); cell.fill = fill; cell.v = "center"; cell.wrap = false; cell.border = { ...border, left: null, right: null };
+      cells[c] = cell;
+    }
+    row.cells = cells;
+  }
+  alignRowCols(o.rows, n); o.edges = edges;
+}
 /* Convierte una tabla con cuadrícula en celdas (con combinadas, bordes y fondos) */
+// un fragmento de texto del PDF que cruza una línea vertical de la tabla son dos celdas: se corta en el espacio más cercano a la línea
+function splitOne(it, T) {
+  const cy = (it.top + it.bottom) / 2;
+  const xs = T.xs.slice(1, -1).filter(X => it.x0 < X - 2 && it.x1 > X + 2 && lineAt(T.v, X, cy - 1, cy + 1));
+  if (!xs.length || !it.text.includes(" ")) return null;
+  const cw = (it.x1 - it.x0) / it.text.length; const out = []; let rest = it;
+  for (const X of xs) {
+    const t = rest.text; let best = -1, bd = Infinity;
+    for (let k = 0; k < t.length; k++) if (t[k] === " ") { const d = Math.abs(rest.x0 + (k + 0.5) * cw - X); if (d < bd) { bd = d; best = k; } }
+    if (best < 0 || bd > 4 * cw + 6) continue;
+    const a = t.slice(0, best).trim(), b = t.slice(best + 1).trim(); if (!a || !b) continue;
+    out.push({ ...rest, text: a, x1: rest.x0 + best * cw });
+    rest = { ...rest, text: b, x0: rest.x0 + (best + 1) * cw };
+  }
+  if (!out.length) return null;
+  out.push(rest); return out;
+}
 function buildGrid(T, items, R, opts) {
+  if (!opts.isOcr) for (let k = items.length - 1; k >= 0; k--) {
+    const it = items[k], cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2;
+    if (cx <= T.x0 || cx >= T.x1 || cy <= T.y0 || cy >= T.y1) continue;
+    const parts = splitOne(it, T); if (parts) items.splice(k, 1, ...parts);
+  }
   const inside = items.filter(it => { const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2; return cx > T.x0 && cx < T.x1 && cy > T.y0 && cy < T.y1; });
   // columnas virtuales: cuando una celda contiene texto en columnas claramente separadas (tablas sin líneas verticales)
   const extraX = [];
   for (let c = 0; c < T.xs.length - 1; c++) {
     const colItems = inside.filter(it => { const cx = (it.x0 + it.x1) / 2; return cx > T.xs[c] && cx < T.xs[c + 1]; });
     const lines = buildLines(colItems, opts.gap);
-    if (lines.filter(L => L.segs.length >= 2).length >= 2) {
-      for (const b of columnsFor(lines, T.x1 + 5)) if (b > T.xs[c] + 3 && b < T.xs[c + 1] - 3) extraX.push(b);
+    // solo si la división se repite en la mayoría de las filas: un texto largo con espacios o un "+" no es otra columna
+    const rowsWithText = new Set(colItems.map(it => { const cy = (it.top + it.bottom) / 2; return T.ys.findIndex((y, k) => cy >= y && cy < T.ys[k + 1]); })).size;
+    const multi = lines.filter(L => L.segs.length >= 2 && !L.segs.some((sg, k) => k > 0 && (/^[+&\/=-]/.test(sg.text) || /[+&\/=,-]$/.test(L.segs[k - 1].text))));
+    if (multi.length >= Math.max(3, 0.6 * rowsWithText)) {
+      for (const b of columnsFor(multi, T.x1 + 5)) if (b > T.xs[c] + 3 && b < T.xs[c + 1] - 3 && !colItems.some(it => it.x0 < b - 1 && it.x1 > b + 1)) extraX.push(b);
     }
   }
-  const xs = [...T.xs, ...extraX].sort((a, b) => a - b), ys = T.ys;
+  if (T.forcedX) extraX.length = 0, extraX.push(...T.forcedX);
+  const xs = [...(T.forcedX ? T.xsKeep : T.xs), ...extraX].sort((a, b) => a - b);
+  // en escaneos, el encabezado suele tener dos niveles sin línea visible entre ellos: se separan por el texto
+  const ys = opts.isOcr ? [...T.ys, ...headerSplits(T, inside, xs)].sort((a, b) => a - b) : T.ys;
   const virtual = new Set(extraX.map(x => x.toFixed(2)));
   const nR = ys.length - 1, nC = xs.length - 1;
-  const vb = (r, c) => virtual.has(xs[c].toFixed(2)) || !!lineAt(T.v, xs[c], ys[r], ys[r + 1]); // límite a la izquierda de la columna c
-  const hb = (r, c) => !!lineAt(T.h, ys[r], xs[c], xs[c + 1]);                                    // límite arriba de la fila r
+  // en escaneos, una línea tenue puede no verse: si el texto de la fila queda a ambos lados del límite sin cruzarlo, se separa
+  const textSplit = (r, c) => {
+    const X = xs[c], lo = xs[Math.max(0, c - 1)], hi = xs[Math.min(xs.length - 1, c + 1)];
+    const its = inside.filter(it => { const cy = (it.top + it.bottom) / 2, cx = (it.x0 + it.x1) / 2; return cy > ys[r] && cy < ys[r + 1] && cx > lo && cx < hi; });
+    if (its.some(it => it.x0 < X - 1 && it.x1 > X + 1)) return false;
+    return its.some(it => it.x1 <= X - 2) && its.some(it => it.x0 >= X + 2);
+  };
+  const H = T.y1 - T.y0;
+  const vCover = (X) => T.v.filter(l => Math.abs(l.pos - X) <= PT_TOL).reduce((a, l) => a + (l.a1 - l.a0), 0) / H;
+  const crossesX = (r, X) => inside.some(it => { const cy = (it.top + it.bottom) / 2; return cy > ys[r] && cy < ys[r + 1] && it.x0 < X - 1 && it.x1 > X + 1; });
+  const rowSplit = (r, c) => {
+    if (!opts.isOcr || r === 0) return false;
+    const Y = ys[r];
+    const its = inside.filter(it => { const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2; return cx > xs[c] && cx < xs[c + 1] && cy > ys[r - 1] && cy < ys[Math.min(ys.length - 1, r + 1)]; });
+    if (its.some(it => it.top < Y - 1 && it.bottom > Y + 1)) return false;
+    return its.some(it => it.bottom <= Y + 1) && its.some(it => it.top >= Y - 1);
+  };
+  const vb = (r, c) => virtual.has(xs[c].toFixed(2)) || !!lineAt(T.v, xs[c], ys[r], ys[r + 1]) || textSplit(r, c) ||
+    (opts.isOcr && vCover(xs[c]) >= 0.5 && !crossesX(r, xs[c])); // límite a la izquierda de la columna c
+  const hb = (r, c) => !!lineAt(T.h, ys[r], xs[c], xs[c + 1]) || rowSplit(r, c);                 // límite arriba de la fila r
   const owner = Array.from({ length: nR }, () => new Array(nC).fill(-1));
   const cells = [];
   for (let r = 0; r < nR; r++) for (let c = 0; c < nC; c++) {
@@ -788,8 +1026,26 @@ function buildGrid(T, items, R, opts) {
   for (const it of inside) {
     const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2;
     let c = 0; while (c < nC - 1 && cx > xs[c + 1]) c++;
+    // un importe alineado a la derecha que pisa la línea de la izquierda pertenece a la columna donde termina
+    if (c < nC - 1 && it.x1 > xs[c + 1] + 2 && Math.abs(it.x1 - xs[c + 2]) < 6 && looksNumeric(it.text)) c++;
     let r = 0; while (r < nR - 1 && cy > ys[r + 1]) r++;
     cells[owner[r][c]].items.push(it);
+  }
+  // fila combinada (p. ej. "TOTAL ......... 26.571.025,50"): el importe va a la columna donde terminan los importes
+  for (const cell of [...cells]) {
+    if (cell.cs < 2 || cell.rs !== 1 || !cell.items.length) continue;
+    const segs = buildLines(cell.items, opts.gap); if (segs.length !== 1) continue;
+    const last = segs[0].segs[segs[0].segs.length - 1]; if (!looksNumeric(last.text)) continue;
+    // un único importe en una celda combinada: solo se mueve si está pegado al borde derecho
+    if (segs[0].segs.length === 1 && Math.abs(last.x1 - cell.x1) >= 10) continue;
+    let k = -1;
+    for (let q = cell.c + 1; q < cell.c + cell.cs; q++) if (Math.abs(xs[q + 1] - last.x1) < 10) k = q;   // alineado a la derecha de esa columna
+    if (k < 0) for (let q = cell.c + 1; q < cell.c + cell.cs; q++) if ((last.x0 + last.x1) / 2 > xs[q]) k = q;
+    if (k <= cell.c) continue;
+    const right = { r: cell.r, c: k, rs: 1, cs: cell.c + cell.cs - k, x0: xs[k], x1: cell.x1, y0: cell.y0, y1: cell.y1, items: last.items };
+    cell.cs = k - cell.c; cell.x1 = xs[k]; cell.items = cell.items.filter(it => !last.items.includes(it));
+    for (let b = k; b < right.c + right.cs; b++) owner[cell.r][b] = cells.length;
+    cells.push(right);
   }
   for (const cell of cells) {
     const fill = regionColor(R, cell.x0 + 1.5, cell.y0 + 1.5, cell.x1 - 1.5, cell.y1 - 1.5);
@@ -907,16 +1163,7 @@ function textBlocks(lines, width, R, opts) {
         return cell;
       }),
     }));
-    // alineación por columna: se mira si los textos coinciden por la izquierda, el centro o la derecha
-    for (let c = 0; c < ncol; c++) {
-      const cs = outRows.map(r => r.cells[c]).filter(x => x && x.items.length);
-      if (cs.length < 2) continue;
-      const spread = (f) => { const v = cs.map(f); return Math.max(...v) - Math.min(...v); };
-      const L = spread(x => Math.min(...x.items.map(i => i.x0))), Rr = spread(x => Math.max(...x.items.map(i => i.x1)));
-      const C = spread(x => (Math.min(...x.items.map(i => i.x0)) + Math.max(...x.items.map(i => i.x1))) / 2);
-      const al = Rr + 0.5 < L && Rr <= C ? "right" : (C + 0.5 < L && C < Rr ? "center" : "left");
-      for (const x of cs) x.h = al;
-    }
+    alignRowCols(outRows, ncol);
     out.push({ kind: "rows", x0: edges[0], x1: edges[edges.length - 1], y0: outRows[0].y0, y1: outRows[outRows.length - 1].y1, edges, rows: outRows });
   }
   return out;
@@ -936,6 +1183,8 @@ function fixOcrText(objs) {
     const vals = cells.map(c => c.text).filter(Boolean);
     if (vals.length < 3) return;
     if (vals.filter(looksNumeric).length >= 0.6 * vals.length) {
+      const sp = vals.filter(v => /^\$ \d/.test(v)).length, ns = vals.filter(v => /^\$\d/.test(v)).length;
+      if (sp || ns) for (const c of cells) if (c.text) c.text = sp >= ns ? c.text.replace(/^\$(?=\d)/, "$ ") : c.text.replace(/^\$ (?=\d)/, "$");
       for (const c of cells) if (c.text && !looksNumeric(c.text) && looksNumeric(swap(c.text))) c.text = swap(c.text);
       return;
     }
@@ -956,6 +1205,17 @@ function fixOcrText(objs) {
     const sizes = cells.filter(c => c.style).map(c => c.style.size); const ms = median(sizes);
     for (const c of cells) if (c.style && ms) c.style.size = ms;
     const colorRefs = cells.filter(c => c.style).map(c => [c.style, "color"]); unifyColors(colorRefs);
+    // tablas sin cuadrícula: el fondo se decide por renglón (filas alternadas), por mayoría
+    if (o.kind === "rows") for (const r of o.rows) {
+      const cs = r.cells.filter(Boolean); if (!cs.length) continue; const cnt = {};
+      for (const c of cs) cnt[c.fill || ""] = (cnt[c.fill || ""] || 0) + 1;
+      const top = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0][0];
+      for (const c of cs) c.fill = top || null;
+      if (r.fill !== undefined) r.fill = top || null;
+    }
+    // texto claro sobre fondo oscuro: en el escaneo el blanco sale grisáceo
+    const lumH = (h) => parseInt(h.slice(0, 2), 16) * 0.3 + parseInt(h.slice(2, 4), 16) * 0.59 + parseInt(h.slice(4, 6), 16) * 0.11;
+    for (const c of cells) if (c.style && c.style.color && c.fill && lumH(c.fill) < 110 && lumH(c.style.color) > 140) c.style.color = "FFFFFF";
   }
   for (const o of objs) {
     const cells = o.kind === "grid" ? o.cells : o.kind === "rows" ? o.rows.flatMap(r => r.cells).filter(Boolean) : [];
@@ -967,50 +1227,357 @@ function fixOcrText(objs) {
   }
 }
 
+/* OCR celda por celda: cada celda se lee aislada (con más resolución si la letra es chica),
+   y en columnas de importes solo se aceptan números y signos. Se queda con la lectura más confiable. */
+/* ---- Limpieza de texto sin sentido y de firmas (solo páginas escaneadas) ---- */
+const VOW = /[aeiouáéíóúüAEIOUÁÉÍÓÚÜyY]/;
+// ¿la palabra leída por OCR puede ser una palabra, número, fecha o código real?
+function plausibleWord(t) {
+  if (/^([$€%°ºª&\/+=*·•#:<>]|[-–—]{1,2}|\+\/-|<=|>=|N[°º]|n[°º]|\(|\)|\.{2,})$/.test(t)) return true;  // signos sueltos habituales
+  // palabras unidas por signos: "Base+IVA", "A+B", "2+1", "+54", "c/u", "Ana&Juan"
+  if (/[+&=\/]/.test(t) && !/^[+&=\/]+$/.test(t)) {
+    const parts = t.split(/[+&=\/]/).filter(Boolean);
+    if (parts.length && parts.every(x => plausibleWord(x) || /^[\p{Lu}\d]{1,3}$/u.test(x) || /^\p{L}$/u.test(x))) return true;
+  }
+  const core = t.replace(/^[("'¿¡]+|[)"'.,;:!?%]+$/g, "");
+  if (!core) return false;
+  if (/^[-+]?[$€]?\s*[\d.,]+%?$/.test(core) && /\d/.test(core)) return true;           // número o importe
+  if (/^\d{1,4}([\/.-]\d{1,4}){1,2}$/.test(core)) return true;                          // fecha
+  if (/^[A-ZÑ]{1,4}-?[\dOoIl]{0,7}\d[\dOoIl]{0,7}$/.test(core) || /^\d{1,8}-?[A-ZÑ]{1,3}$/.test(core)) return true; // código (A100, 12-B)
+  if (/^[\p{L}]+([-'’][\p{L}]+)*$/u.test(core)) {
+    if (core.length === 1) return /^[aeoyuAEOYU]$/.test(core);                          // a, e, o, y, u
+    if (!VOW.test(core)) return /^[A-ZÑ]{2,5}$/.test(core);                             // siglas (DNI, CUIT, SRL)
+    if (/[^aeiouáéíóúüy\W\d_]{5,}/i.test(core)) return false;                            // 5 consonantes seguidas
+    const up = core.replace(/[^\p{Lu}]/gu, "").length;
+    return up <= 1 && /^\p{Lu}?[^\p{Lu}]*$/u.test(core) || up === core.replace(/[^\p{L}]/gu, "").length; // Palabra, palabra o PALABRA
+  }
+  if (/^[\p{L}]{1,3}\.$/u.test(t) || /^([\p{L}]\.){2,4}$/u.test(t)) return true;         // abreviaturas (Sr., S.A.)
+  if (/^[\p{L}\d]+([.\/:-][\p{L}\d]+)+$/u.test(core)) return true;                       // CUIT, N°, horas, mails cortos
+  return false;
+}
+// se conserva una palabra si es plausible con confianza razonable, o si el OCR está muy seguro
+function keepWord(w) { const c = w.conf || 0; const n = w.text.replace(/[^\p{L}\p{N}]/gu, "").length;
+  return (plausibleWord(w.text) && c >= (n === 1 ? 75 : n === 0 ? 60 : 45)) || (c >= 90 && n >= 4); }
+// celda o renglón con contenido real: una palabra de 3 letras o más, o un número de 2 cifras o más
+function strongText(t) { return (t || "").split(/\s+/).some(w => plausibleWord(w) && (w.replace(/[^\p{L}]/gu, "").length >= 3 || w.replace(/\D/g, "").length >= 2 || (/[+&=\/]/.test(w) && w.replace(/[^\p{L}\p{N}]/gu, "").length >= 2))); }
+// qué proporción de los caracteres de un texto pertenecen a palabras con sentido
+function senseRatio(text) {
+  const ws = (text || "").split(/\s+/).filter(Boolean); let ok = 0, all = 0;
+  for (const w of ws) { const n = w.replace(/[^\p{L}\p{N}]/gu, "").length; all += Math.max(1, n); if (plausibleWord(w)) ok += n; }
+  return all ? ok / all : 0;
+}
+// capa de texto que trae el PDF pero que es basura (OCR viejo de mala calidad o fuente sin tabla de caracteres)
+function badTextLayer(items) {
+  const txt = items.map(it => it.text).join(" "); const n = txt.split(/\s+/).filter(Boolean).length;
+  return n >= 25 && senseRatio(txt) < 0.7;
+}
+// quita palabras sin que el hueco que dejan parta el renglón en dos columnas
+function dropKeepingFlow(items, keep) {
+  const kept = items.filter(keep), gone = items.filter(it => !keep(it));
+  for (const d of gone) {
+    const h = d.bottom - d.top, same = (it) => Math.min(it.bottom, d.bottom) - Math.max(it.top, d.top) > 0.5 * Math.min(h, it.bottom - it.top);
+    let L = null, R = null;
+    for (const it of kept) { if (!same(it)) continue;
+      if (it.x1 <= d.x0 + 2 && (!L || it.x1 > L.x1)) L = it;
+      if (it.x0 >= d.x1 - 2 && (!R || it.x0 < R.x0)) R = it; }
+    if (L && R && d.x0 - L.x1 < 0.45 * h && R.x0 - d.x1 < 0.45 * h) L.x1 = Math.max(L.x1, d.x1); // solo si estaba entre dos palabras de la misma frase
+  }
+  return kept;
+}
+// celda "débil": sin palabra de 3 letras ni número de 2 cifras
+function weakCellOk(t) { return /^[-–—$%]?\s*\d+([.,]\d+)?\s*%?$/.test(t) || /^[-–—]$/.test(t) || looksDate(t); }
+const SIGN_LABEL = /^(firmas?|aclaraci[oó]n|aclar\.?|sello|firma y aclaraci[oó]n|firma y sello)\b/i;
+/* Firmas manuscritas: se quitan los garabatos sobre la línea de firma, el rótulo "Firma", y la aclaración (nombre del firmante) */
+function dropSignatures(items, gap, tables = []) {
+  const inTable = (it) => { const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2; return tables.some(t => cx > t.x0 && cx < t.x1 && cy > t.y0 && cy < t.y1); };
+  const lines = buildLines(items.filter(it => !inTable(it)), gap); const drop = new Set();
+  for (const L of lines) for (const sg of L.segs) {
+    const words = sg.text.split(/\s+/);
+    if (!SIGN_LABEL.test(sg.text) || words.length > 5) continue;
+    const x0 = sg.x0 - 90, x1 = sg.x1 + 160, h = L.bottom - L.top;
+    sg.items.forEach(it => drop.add(it));
+    for (const it of items) {
+      const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2;
+      if (cx < x0 || cx > x1 || inTable(it)) continue;
+      if (cy < L.top && cy > L.top - 75) drop.add(it);                                   // garabato y línea de firma, arriba del rótulo
+      else if (Math.abs(cy - (L.top + L.bottom) / 2) < h * 0.8 && it.x0 >= sg.x0) drop.add(it); // la aclaración, en el mismo renglón
+      else if (/^firma/i.test(sg.text) && cy > L.bottom && cy < L.bottom + 2.2 * h && !SIGN_LABEL.test(it.text)) drop.add(it); // nombre impreso debajo
+    }
+  }
+  return items.filter(it => !drop.has(it));
+}
+// columnas de firmas en una tabla escaneada: se vacían (no se convierten garabatos en letras)
+function clearSignatureColumns(grids) {
+  for (const g of grids) {
+    const hdr = g.cells.filter(c => c.r === 0 && c.text && SIGN_LABEL.test(c.text.trim()));
+    for (const h of hdr) for (const c of g.cells) if (c.r > 0 && c.c >= h.c && c.c + c.cs <= h.c + h.cs) { c.text = ""; c.items = []; c.style = null; }
+  }
+}
+// en cada columna, las celdas con letras o signos sueltos se vacían, salvo que la columna entera sea así (marcas "X", "S/N")
+function clearWeak(cells, ret) {
+  const byC = {}; for (const c of cells) if (c.text) (byC[c.__c ?? c.c] ||= []).push(c);
+  const cleared = [];
+  for (const cs of Object.values(byC)) {
+    const weak = cs.filter(c => !strongText(c.text) && !weakCellOk(c.text.trim()));
+    if (weak.length >= 0.6 * cs.length && cs.length >= 3) continue;
+    for (const c of weak) { c.text = ""; c.items = []; c.style = null; cleared.push(c); }
+  }
+  return cleared;
+}
+// quita filas y tablas sin sentido; devuelve los objetos que quedan
+function dropNonsense(objs) {
+  const out = [];
+  for (const o of objs) {
+    if (o.kind === "text") { const t = o.cell.text || "", its = o.cell.items || [];
+      const conf = its.reduce((a, it) => a + (it.conf || 0) * it.text.length, 0) / Math.max(1, its.reduce((a, it) => a + it.text.length, 0));
+      if (strongText(t) && senseRatio(t) >= 0.6 && conf >= 70) out.push(o); continue; }
+    if (o.kind === "grid") {
+      for (const c of o.cells) if (c.text && senseRatio(c.text) < 0.5) { c.text = ""; c.items = []; c.style = null; }
+      clearWeak(o.cells.filter(c => c.r > 0));
+      // pedacito de un número vecino que pisó la línea ("2" + "6.571.025,50"): se descarta
+      for (const c of o.cells) {
+        if (!c.text || c.text.length > 2 || !c.items.length) continue;
+        const n = o.cells.find(d => d.r === c.r && d.c === c.c + c.cs && d.items && d.items.length);
+        if (n && Math.max(...c.items.map(i => i.x1)) > c.x1 - 4 && Math.min(...n.items.map(i => i.x0)) < n.x0 + 6) { c.text = ""; c.items = []; c.style = null; }
+      }
+      const filled = o.cells.filter(c => c.text).length, strong = o.cells.filter(c => strongText(c.text)).length;
+      if (strong >= 2 && strong >= 0.4 * filled) out.push(o); continue;
+    }
+    if (o.kind === "rows") {
+      for (const r of o.rows) r.cells = r.cells.map(c => c && c.text && senseRatio(c.text) < 0.5 ? null : c);
+      { const flat = []; o.rows.forEach((r, ri) => r.cells.forEach((c, ci) => { if (c && ri > 0) { c.__c = ci; flat.push(c); } }));
+        for (const c of clearWeak(flat, true)) o.rows.forEach(r => { const k = r.cells.indexOf(c); if (k >= 0) r.cells[k] = null; }); flat.forEach(c => delete c.__c); }
+      o.rows = o.rows.filter(r => r.cells.some(c => c && c.text));
+      const nC = o.edges.length - 1, cells = o.rows.reduce((n, r) => n + r.cells.filter(c => c && c.text).length, 0);
+      // una "tabla" casi vacía y muy ancha es ruido (manchas o fotos leídas como texto)
+      const strong = o.rows.reduce((n, r) => n + r.cells.filter(c => c && strongText(c.text)).length, 0);
+      if (!o.rows.length || strong < 2 || strong < 0.5 * cells || cells / (o.rows.length * nC) < 0.25) continue;
+      o.y0 = o.rows[0].y0 ?? o.y0; o.y1 = o.rows[o.rows.length - 1].y1 ?? o.y1; out.push(o); continue;
+    }
+    out.push(o);
+  }
+  return out;
+}
+// palabra leída por OCR: se descartan restos de líneas ("—", "«", "o_o") y se limpian bordes
+function cleanWord(text, conf) {
+  let t = (text || "").trim(); if (!t) return "";
+  const alnum = /[\p{L}\p{N}]/u;
+  if (!alnum.test(t)) return (/^\(?[$€%]\)?$/.test(t) && conf >= 40) || (conf >= 75 && /^[-–]$/.test(t)) || (conf >= 40 && /^([+=*\/&#%()°]|\+\/-|<=|>=|<|>)$/.test(t)) ? t : "";
+  if (/_/.test(t) && conf < 60) return "";
+  t = t.replace(/^[^\p{L}\p{N}$(¿¡"'+#\/-]+/u, "").replace(/[^\p{L}\p{N}%).,;:"'!?]+$/u, "");
+  if (t.length === 1 && conf < 45 && !/\d/.test(t)) return "";
+  return t;
+}
+// quita de una celda las palabras de ruido: muy baja confianza junto a palabras bien leídas, o guiones sueltos al final
+function denoise(words) {
+  if (words.length < 2) return words;
+  const mx = Math.max(...words.map(x => x.conf || 0));
+  for (let i = words.length - 1; i >= 0; i--) if ((words[i].conf || 0) < 30 && mx - (words[i].conf || 0) > 10) words.splice(i, 1);
+  // carácter suelto con confianza dudosa al lado de palabras bien leídas ("Sucursal 1")
+  if (words.some(x => x.text.replace(/[^\p{L}]/gu, "").length >= 3)) for (let i = words.length - 1; i >= 0; i--) { const w = words[i]; if (w.text.replace(/[^\p{L}\p{N}]/gu, "").length === 1 && (w.conf || 0) < 65 && words.length > 1) words.splice(i, 1); }
+  const sorted = [...words].sort((a, b) => a.x0 - b.x0), last = sorted[sorted.length - 1];
+  if (sorted.length > 1 && /^[-–—]$/.test(last.text) && /\p{L}/u.test(sorted.map(x => x.text).join(""))) words.splice(words.indexOf(last), 1);
+  return words;
+}
+/* Negrita en escaneos: Tesseract no la informa, se estima por el grosor del trazo (relativo al tamaño de letra).
+   En tablas se decide por fila (encabezados y totales suelen ir en negrita completos). */
+function markBoldOcr(objs, clean, f) {
+  const ctx = clean.getContext("2d", { willReadFrequently: true });
+  const strokeOf = (it) => {
+    const x0 = Math.max(0, Math.round(it.x0 * f)), y0 = Math.max(0, Math.round(it.top * f)), w = Math.min(clean.width - x0, Math.round((it.x1 - it.x0) * f)), h = Math.min(clean.height - y0, Math.round((it.bottom - it.top) * f));
+    if (w < 4 || h < 4) return null;
+    const d = ctx.getImageData(x0, y0, w, h).data; let dark = 0, runs = 0;
+    for (let y = 0; y < h; y++) { let prev = false; for (let x = 0; x < w; x++) { const on = d[(y * w + x) * 4] < 128; if (on) { dark++; if (!prev) runs++; } prev = on; } }
+    return runs > 8 ? dark / runs : null;
+  };
+  const sw = (c) => { if (!c || !c.style || !c.items || !c.items.length) return null;
+    let s = 0, n = 0; for (const it of c.items) { const v = strokeOf(it); if (v) { s += v * it.text.length; n += it.text.length; } }
+    return n >= 3 ? s / n / (c.style.size || 10) : null; };
+  const groups = []; // cada grupo: celdas que comparten la decisión (una fila de tabla, o un texto suelto)
+  for (const o of objs) {
+    if (o.kind === "grid") { const byR = {}; for (const c of o.cells) (byR[c.r] ||= []).push(c); groups.push(...Object.values(byR).map(cs => ({ cs, row: true }))); }
+    else if (o.kind === "rows") for (const r of o.rows) groups.push({ cs: r.cells.filter(Boolean), row: true });
+    else if (o.cell) groups.push({ cs: [o.cell], row: false });
+  }
+  for (const g of groups) { const v = g.cs.map(sw).filter(x => x); g.v = v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; }
+  const rowVals = groups.filter(g => g.row && g.v).map(g => g.v), allVals = groups.filter(g => g.v).map(g => g.v);
+  const base = median(rowVals.length >= 3 ? rowVals : allVals); if (!base || allVals.length < 3) return;
+  for (const g of groups) if (g.v) { const bold = g.v > base * 1.2; for (const c of g.cs) if (c.style) c.style.bold = bold; }
+}
+async function refineCellsOcr(grids, clean, f, R, opts) {
+  const ctxS = clean.getContext("2d", { willReadFrequently: true });
+  const jobs = [];
+  const isNumText = (t) => /\d/.test(t) && (t.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length <= 2;
+  for (const g of grids) {
+    const colNum = {};
+    const byCol = {}; for (const c of g.cells) if (c.cs === 1 && c.text) (byCol[c.c] ||= []).push(c);
+    for (const [c, cs] of Object.entries(byCol)) { const body = cs.slice(1); colNum[c] = body.length >= 2 && body.filter(x => isNumText(x.text)).length >= 0.6 * body.length; }
+    for (const cell of g.cells) {
+      // margen chico a los costados: los importes largos llegan casi hasta la línea y no se debe cortar el primer dígito
+      const ins = Math.min(3, (cell.y1 - cell.y0) * 0.14), insX = Math.min(1.2, (cell.x1 - cell.x0) * 0.05);
+      const x0 = Math.round((cell.x0 + insX) * f), y0 = Math.round((cell.y0 + ins) * f), x1 = Math.round((cell.x1 - insX) * f), y1 = Math.round((cell.y1 - ins) * f);
+      const w = x1 - x0, h = y1 - y0; if (w < 10 || h < 10) continue;
+      const img = ctxS.getImageData(x0, y0, w, h), px = img.data;
+      // restos de líneas o de bordes oscuros pegados al borde del recorte: se pintan de blanco
+      // fondo de la celda (p. ej. gris en encabezados invertidos): se lleva a blanco
+      { const smp = []; for (let i = 0; i < px.length; i += 28) smp.push(px[i]); smp.sort((a, b) => a - b);
+        const bg = Math.max(60, smp[Math.floor(smp.length * 0.7)]);
+        if (bg < 235) for (let i = 0; i < px.length; i += 4) { const v = Math.min(255, Math.round(px[i] * 255 / bg)); px[i] = px[i + 1] = px[i + 2] = v; } }
+      const darkRow = (y) => { let n = 0; for (let x = 0; x < w; x++) if (px[(y * w + x) * 4] < 140) n++; return n > 0.45 * w; };
+      const darkCol = (x) => { let n = 0; for (let y = 0; y < h; y++) if (px[(y * w + x) * 4] < 140) n++; return n > 0.45 * h; };
+      const wipe = (xa, ya, xb, yb) => { for (let y = ya; y < yb; y++) for (let x = xa; x < xb; x++) { const k = (y * w + x) * 4; px[k] = px[k + 1] = px[k + 2] = 255; } };
+      const M = Math.max(3, Math.round(0.12 * h));
+      for (let y = 0; y < M; y++) if (darkRow(y)) wipe(0, 0, w, y + 2);
+      for (let y = h - 1; y >= h - M; y--) if (darkRow(y)) wipe(0, Math.max(0, y - 1), w, h);
+      for (let x = 0; x < M; x++) if (darkCol(x)) wipe(0, 0, x + 2, h);
+      for (let x = w - 1; x >= w - M; x--) if (darkCol(x)) wipe(Math.max(0, x - 1), 0, w, h);
+      let ink = 0;
+      for (let i = 0; i < px.length; i += 16) if (px[i] < 120) ink++;
+      if (ink < 6 || (!cell.items.length && ink < 30)) continue; // celda vacía con apenas una mancha o el borde de un número vecino
+      const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h; tmp.getContext("2d").putImageData(img, 0, 0);
+      const scale = h < 90 ? 2 : 1, pad = 14;
+      const cv = document.createElement("canvas"); cv.width = w * scale + pad * 2; cv.height = h * scale + pad * 2;
+      const cx = cv.getContext("2d"); cx.fillStyle = "#fff"; cx.fillRect(0, 0, cv.width, cv.height);
+      cx.imageSmoothingQuality = "high"; cx.drawImage(tmp, 0, 0, w, h, pad, pad, w * scale, h * scale);
+      const lineH = median(cell.items.map(it => (it.bottom - it.top) * f)) || 40;
+      const psm = h < 1.9 * lineH ? 7 : 6;
+      const numeric = colNum[cell.c] && cell.cs === 1 && !!cell.text && isNumText(cell.text);
+      jobs.push(ocrCanvas(cv, 300 * scale, { blocks: true, psm, whitelist: numeric ? "0123456789.,-$()%" : null })
+        .then(d => ({ cell, d, x0, y0, scale, pad })).catch(() => null));
+    }
+  }
+  for (const r of await Promise.all(jobs)) {
+    if (!r) continue;
+    const { cell, d, x0, y0, scale, pad } = r;
+    const map = (v, o) => (o + (v - pad) / scale) / f;
+    const words = [];
+    for (const b of d.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
+      const lh = (l.bbox.y1 - l.bbox.y0) / scale / f; const size = Math.max(6, Math.round(lh * 0.95 * 2) / 2);
+      for (const w of l.words || []) {
+        const t = cleanWord(w.text, w.confidence); if (!t) continue;
+        words.push({ x0: map(w.bbox.x0, x0), x1: map(w.bbox.x1, x0), top: map(w.bbox.y0, y0), bottom: map(w.bbox.y1, y0), h: lh * 1.1, text: t, ocr: true, conf: w.confidence,
+          style: { name: "Arial", bold: !!w.is_bold, italic: !!w.is_italic, size: ocrSize(w.bbox, scale * f, size) } });
+      }
+    }
+    if (!words.length) continue;
+    const avg = (a) => a.reduce((s, x) => s + (x.conf || 0), 0) / Math.max(1, a.length);
+    const junk = (a) => { const t = a.map(x => x.text).join(""); return t.length ? (t.match(/[^\p{L}\p{N}.,$%()\/:-]/gu) || []).length / t.length : 1; };
+    if (window.__cellDbg) window.__cellDbg.push({ pre: 1, r: cell.r, c: cell.c, old: cell.items.map(x => x.text + ":" + Math.round(x.conf)).join(" "), neu: words.map(x => x.text + ":" + Math.round(x.conf)).join(" ") });
+    const oldT = cell.items.map(x => x.text).join(" "), newT = words.map(x => x.text).join(" ");
+    if (looksNumeric(oldT) && !looksNumeric(newT)) continue;
+    const wf = (t) => /^[-+(]?\s*[$€]?\s*(\d{1,3}(\.\d{3})*(,\d{1,4})?|\d{1,3}(,\d{3})*(\.\d{1,4})?)\s*[%)-]?$/.test(t);
+    if (wf(oldT) && !wf(newT)) continue;
+    const digits = (t) => t.replace(/[.,]\d{1,2}\D*$/, "").replace(/\D/g, "").length; // cifras de la parte entera
+    const dec = (t) => (/[.,](\d+)\D*$/.exec(t) || [, ""])[1].length;
+    const fixesCents = wf(newT) && dec(newT) === 2 && dec(oldT) !== 2; // "171,550" -> "171,50"
+    if (!fixesCents && wf(oldT) && wf(newT) && digits(newT) < digits(oldT)) continue; // la relectura perdió cifras (recorte): queda la primera
+    if (wf(oldT) && wf(newT) && dec(oldT) === 2 && dec(newT) !== 2) continue; // centavos: siempre 2 decimales
+    // con lista de caracteres permitidos Tesseract no informa confianza: decide el formato del número
+    if (wf(newT) && !wf(oldT)) { words.forEach(x => x.conf = Math.max(x.conf || 0, 60)); }
+    else if (words.every(x => !x.conf) && cell.items.length) continue;
+    // un carácter suelto pegado al borde de la celda es un resto de la línea, no texto
+    const edgeJunk = (arr) => { if (arr.length < 2) return; for (let q = arr.length - 1; q >= 0; q--) { const w = arr[q]; if (w.text.replace(/[^\p{L}\p{N}]/gu, "").length <= 1 && (w.x0 < cell.x0 + 3 || w.x1 > cell.x1 - 3) && !looksNumeric(arr.map(x => x.text).join(""))) arr.splice(q, 1); } };
+    edgeJunk(words); edgeJunk(cell.items);
+    denoise(words); const nOld = cell.items.length; denoise(cell.items);
+    if (cell.items.length !== nOld) { const fill = cell.fill; finishCell(cell, R, fill || "FFFFFF", opts); cell.fill = fill; }
+    const better = (wf(newT) && !wf(oldT)) || (!cell.items.length ? avg(words) >= 55 : (avg(words) >= avg(cell.items) - 3 && junk(words) <= junk(cell.items) + 0.05));
+    if (window.__cellDbg) window.__cellDbg.push({ r: cell.r, c: cell.c, old: cell.items.map(x => x.text + ":" + Math.round(x.conf)).join(" "), neu: words.map(x => x.text + ":" + Math.round(x.conf)).join(" "), better });
+    if (better) {
+      if (/^\$ /.test(oldT) && words.length && /^\$\d/.test(words[0].text)) words[0].text = "$ " + words[0].text.slice(1);
+      cell.items = words;
+      const fill = cell.fill; finishCell(cell, R, fill || "FFFFFF", opts); cell.fill = fill;
+    }
+  }
+}
+
 async function extractTables(file, ui, opts) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const doc = await openPdf(bytes, file.name);
   const pdfjs = await getPdfjs();
-  const pages = []; let ocrPages = 0, gridCount = 0;
+  const pages = []; let ocrPages = 0, gridCount = 0; const emptyPages = []; const templates = [];
   for (let i = 1; i <= doc.numPages; i++) {
     if (ui.cancelled()) throw new Error("Cancelado");
     ui.progress((i - 1) / doc.numPages, `Analizando página ${i} de ${doc.numPages}`);
     const page = await doc.getPage(i);
     let r = await renderPage(page, 144);
-    let { items, width, height } = await itemsFromPage(page, pdfjs); let isOcr = false;
+    let { items, width, height } = await itemsFromPage(page, pdfjs); let isOcr = false, ocrClean = null, ocrF = 1;
     let R;
-    if (items.reduce((n, it) => n + it.text.length, 0) < 20) {
+    const badLayer = badTextLayer(items);
+    if (items.reduce((n, it) => n + it.text.length, 0) < 20 || badLayer) {
       await getOcr(ui.status);
-      ui.status(`Página ${i}: sin texto, aplicando OCR…`);
+      ui.status(badLayer ? `Página ${i}: el texto que trae el PDF no tiene sentido (OCR previo malo o fuente sin codificar), se vuelve a leer con OCR…` : `Página ${i}: sin texto, aplicando OCR…`);
       const big = await renderPage(page, 300);
       despeckle(big.canvas);
       const f = big.dpi / 72;
-      // las líneas de la tabla confunden al OCR: se detectan y se borran antes de reconocer
-      const prep = (img) => { const RR = detectRules(scaleCanvas(img, 144 / big.dpi), 2); return { RR, clean: eraseRules(cloneCanvas(img), RR, f) }; };
-      let img = big.canvas, P = prep(img);
+      // 1) se endereza la página si el escaneo quedó torcido
+      const ang = skewAngle(big.canvas);
+      let img = rotateDeg(big.canvas, ang);
+      // 2) las líneas de la tabla confunden al OCR: se detectan y se borran; el fondo se empareja
+      const prep = (im) => { const RR = detectRules(scaleCanvas(im, 144 / big.dpi), 2); return { RR, clean: eraseRules(normalizeBg(cloneCanvas(im)), RR, f) }; };
+      let P = prep(img);
       let res = await ocrBest(P.clean, big.dpi, { blocks: true }, true);
-      if (res.k) { img = rotateCanvas(big.canvas, res.k); P = prep(img); res = { data: await ocrCanvas(P.clean, big.dpi, { blocks: true }), k: res.k }; }
+      if (res.k) { img = rotateCanvas(img, res.k); P = prep(img); res = { data: await ocrCanvas(P.clean, big.dpi, { blocks: true }), k: res.k }; }
       items = itemsFromOcr(res.data, f);
       width = img.width / f; height = img.height / f;
+      ocrClean = P.clean; ocrF = f; window.__lastClean = P.clean;
       R = P.RR;
+      { const pc = regionColor({ ...R, paper: null }, 0, 0, width, height); R.paper = [0, 2, 4].map(k => parseInt(pc.slice(k, k + 2), 16)); R.paperMap = paperMap(R); }
       ocrPages++; isOcr = true;
     } else {
       R = detectRules(r.canvas, r.dpi / 72);
     }
-    const objs = [];
-    const grids = findGridTables(R).map(T => buildGrid(T, items, R, opts)).filter(g => g.used.length);
+    let objs = [];
+    // "líneas" que en realidad son trazos de letras (XXXX, guiones bajos, tachados dentro del texto): se ignoran
+    { const onText = (l) => items.some(it => l.pos > it.top + 1 && l.pos < it.bottom - 1 && l.a0 >= it.x0 - 3 && l.a1 <= it.x1 + 3);
+      R.h = R.h.filter(l => !onText(l)); if (R.raw) R.raw.h = R.raw.h.filter(l => !onText(l)); }
+    if (isOcr) {
+      // fuera de las tablas se descarta lo que no tiene sentido; dentro, cada celda se relee y se limpia después
+      const TT = findGridTables(R), inT = (it) => { const cx = (it.x0 + it.x1) / 2, cy = (it.top + it.bottom) / 2; return TT.some(t => cx > t.x0 && cx < t.x1 && cy > t.y0 && cy < t.y1); };
+      items = dropKeepingFlow(items, it => inT(it) || keepWord(it));
+      if (opts.dropSignatures !== false) items = dropSignatures(items, opts.gap, TT);
+    }
+    const grids = findGridTables(R).map(T => {
+      // si ya hubo una tabla igual (mismo ancho y posición) en otra página, se usan sus columnas
+      const tpl = opts.sameColumns === false ? null : findTemplate(templates, "grid", T.x0, T.x1);
+      if (tpl) {
+        const want = fitEdges(tpl.xs, T.x0, T.x1), near = (a, b) => Math.abs(a - b) <= 4;
+        const missing = want.slice(1, -1).filter(x => !T.xs.some(y => near(x, y)));
+        const extra = T.xs.slice(1, -1).filter(y => !want.some(x => near(x, y)));
+        const inner = want.length - 2, matched = inner - missing.length;
+        // solo si es claramente la misma tabla: otra página y la mayoría de sus columnas coinciden
+        if (tpl.page !== i && inner > 0 && matched >= 0.6 * inner && (missing.length || extra.length)) T = { ...T, xsKeep: T.xs.filter(y => !extra.includes(y)), forcedX: missing };
+      }
+      const g = buildGrid(T, items, R, { ...opts, isOcr });
+      g.tpl = tpl && tpl.page !== i ? tpl : (tpl || (templates.push({ kind: "grid", page: i, x0: g.x0, x1: g.x1, xs: T.xsKeep || T.xs, gxs: g.xs }), templates[templates.length - 1]));
+      return g;
+    }).filter(g => g.used.length || isOcr);
+    if (isOcr && grids.length) { ui.status(`Página ${i}: leyendo cada celda de la tabla…`); await refineCellsOcr(grids, ocrClean, ocrF, R, opts); if (opts.dropSignatures !== false) clearSignatureColumns(grids); }
     gridCount += grids.length;
     const usedSet = new Set(grids.flatMap(g => g.used));
     objs.push(...grids);
     const rest = items.filter(it => !usedSet.has(it));
-    objs.push(...textBlocks(buildLines(rest, opts.gap), width, R, opts));
-    if (isOcr) fixOcrText(objs);
+    for (const o of textBlocks(buildLines(rest, opts.gap), width, R, opts)) {
+      if (o.kind === "rows" && opts.sameColumns !== false) {
+        const tpl = findTemplate(templates, "rows", o.edges[0], o.edges[o.edges.length - 1]);
+        const want = tpl ? fitEdges(tpl.edges, o.edges[0], o.edges[o.edges.length - 1]) : null;
+        const matched = want ? want.slice(1, -1).filter(x => o.edges.some(y => Math.abs(x - y) <= 6)).length : 0;
+        if (tpl && tpl.page !== i && matched >= 0.5 * (want.length - 2)) {
+          if (tpl.edges.length !== o.edges.length || want.some((x, k) => Math.abs(x - o.edges[k]) > 4)) remapRows(o, tpl.edges, R, opts);
+          o.tpl = tpl;
+        } else if (!tpl) { o.tpl = { kind: "rows", page: i, x0: o.edges[0], x1: o.edges[o.edges.length - 1], edges: o.edges.slice() }; templates.push(o.tpl); }
+      }
+      objs.push(o);
+    }
+    if (isOcr) { objs = dropNonsense(objs); markBoldOcr(objs, ocrClean, ocrF); fixOcrText(objs); sameSizeAsTemplate(objs); if (!objs.length) { emptyPages.push(i); ui.status(`Página ${i}: no tiene texto legible, se omite.`); } }
+    for (const o of objs) if (o.kind !== "text") harmonizeTable(o, isOcr, i);
     objs.sort((a, b) => a.y0 - b.y0);
     pages.push({ objs, width, height });
   }
   await (doc.loadingTask ? doc.loadingTask.destroy() : doc.cleanup());
+  const mergedTables = opts.mergePages === false ? 0 : mergeAcrossPages(pages);
+  gridCount = pages.reduce((n, p) => n + p.objs.filter(o => o.kind === "grid").length, 0);
   if (opts.dedupe) dedupeHeaders(pages);
-  return { pages, ocrPages, gridCount };
+  return { pages, ocrPages, gridCount, emptyPages, mergedTables };
 }
 function rowTexts(o) {
   if (o.kind === "rows") return o.rows.map(r => r.cells.map(c => (c ? c.text : "")));
@@ -1018,6 +1585,74 @@ function rowTexts(o) {
   return [[o.cell.text]];
 }
 /* En tablas "sueltas" (sin cuadrícula) que continúan en otra página, quita el encabezado repetido */
+/* ---- Tablas que siguen en la página siguiente: se unen en una sola ---- */
+const PAGE_NUM = /^((p[áa]g(ina)?|hoja|folio)\.?\s*(n[°º]\s*)?)?\d{1,4}\s*((de|\/|of)\s*\d{1,4})?$|^-\s*\d{1,4}\s*-$/i;
+function rowTextsOf(o, r) { return o.kind === "grid" ? o.cells.filter(c => c.r === r).sort((a, b) => a.c - b.c).map(c => (c.text || "").trim()) : (o.rows[r] ? o.rows[r].cells.map(c => (c && c.text || "").trim()) : []); }
+function colEdges(o) { return o.kind === "grid" ? o.xs : o.edges; }
+// filas totalmente vacías (sin texto ni fondo) que quedan en la unión de dos páginas
+function dropEmptyRows(g) {
+  for (let r = g.ys.length - 2; r >= 1; r--) {
+    const cs = g.cells.filter(c => c.r <= r && c.r + c.rs > r);
+    if (cs.some(c => c.rs > 1 || c.text || c.fill)) continue;
+    const h = g.ys[r + 1] - g.ys[r];
+    g.cells = g.cells.filter(c => c.r !== r);
+    for (const c of g.cells) if (c.r > r) { c.r--; c.y0 -= h; c.y1 -= h; }
+    g.ys.splice(r + 1, 1); for (let k = r + 1; k < g.ys.length; k++) g.ys[k] -= h;
+  }
+  g.y1 = g.ys[g.ys.length - 1];
+}
+function mergeAcrossPages(pages) {
+  let merged = 0;
+  const norm = (a) => a.map(t => t.toLowerCase().replace(/\s+/g, " ")).join("\u0001");
+  for (let i = 0; i + 1 < pages.length; i++) {
+    const P = pages[i], Q = pages[i + 1];
+    const tabsP = P.objs.filter(o => o.kind !== "text"), tabsQ = Q.objs.filter(o => o.kind !== "text");
+    if (!tabsP.length || !tabsQ.length) continue;
+    const A = tabsP.reduce((a, b) => (b.y1 > a.y1 ? b : a)), B = tabsQ.reduce((a, b) => (b.y0 < a.y0 ? b : a));
+    // después de A (en su página) y antes de B (en la siguiente) solo puede haber pies/encabezados de página
+    const H = P.height || 842, HQ = Q.height || 842;
+    const after = P.objs.filter(o => o !== A && o.y0 >= A.y1 - 1), before = Q.objs.filter(o => o !== B && o.y1 <= B.y0 + 1);
+    const footerOk = after.every(o => o.kind === "text" && (PAGE_NUM.test(o.cell.text.trim()) || o.y0 > H * 0.85));
+    const headerOk = before.every(o => o.kind === "text" && (PAGE_NUM.test(o.cell.text.trim()) || o.y1 < HQ * 0.15 || P.objs.some(p => p.kind === "text" && p.cell.text === o.cell.text)));
+    if (!footerOk || !headerOk || A.kind !== B.kind) continue;
+    const eA = colEdges(A), eB = colEdges(B);
+    if (eA.length !== eB.length) continue;
+    const tol = Math.max(6, 0.03 * (eA[eA.length - 1] - eA[0]));
+    const aligned = eA.every((x, k) => Math.abs(x - eB[k]) <= tol);
+    const hA = rowTextsOf(A, 0), hB = rowTextsOf(B, 0);
+    const repeated = hA.some(Boolean) && norm(hA) === norm(hB);
+    if (!aligned && !repeated) continue;
+    const skip = repeated ? 1 : 0;
+    if (A.kind === "grid") {
+      const nR = A.ys.length - 1, dy = A.ys[A.ys.length - 1] - B.ys[skip];
+      A.ys = A.ys.concat(B.ys.slice(skip + 1).map(y => y + dy));
+      for (const c of B.cells) if (c.r >= skip) A.cells.push({ ...c, r: c.r - skip + nR, y0: c.y0 + dy, y1: c.y1 + dy });
+      A.y1 = A.ys[A.ys.length - 1];
+    } else {
+      if (B.rows.length <= skip) continue;
+      const dy = A.rows[A.rows.length - 1].y1 - B.rows[skip].y0;
+      for (const r of B.rows.slice(skip)) A.rows.push({ ...r, y0: r.y0 + dy, y1: r.y1 + dy });
+      A.y1 = A.rows[A.rows.length - 1].y1;
+    }
+    if (A.kind === "grid") dropEmptyRows(A); else A.rows = A.rows.filter(r => r.cells.some(c => c && (c.text || c.fill)));
+    // la parte de B ya está en A: se quita de su página, junto con los números de página que quedaron en medio
+    Q.objs = Q.objs.filter(o => o !== B && !(o.kind === "text" && PAGE_NUM.test(o.cell.text.trim())));
+    P.objs = P.objs.filter(o => !(o.kind === "text" && PAGE_NUM.test(o.cell.text.trim())));
+    // si la tabla sigue en la página de después, A se usa otra vez: se pone al final de Q para el próximo paso
+    if (!Q.objs.some(o => o.kind !== "text")) {
+      // membrete repetido (título, datos del titular) en la página que solo tenía la continuación: se quita
+      const home = A.__home || P; Q.objs = Q.objs.filter(o => !(o.kind === "text" && (home.objs.concat(P.objs)).some(p => p.kind === "text" && p.cell.text === o.cell.text)));
+      // lo que queda en esa página (notas al pie de la tabla) va a continuación de la tabla unida
+      const dyT = A.y1 - B.y1; for (const o of Q.objs) if (o.kind === "text" && o.y0 >= B.y1 - 1) { o.y0 += dyT; o.y1 += dyT; o.__move = true; } Q.objs.push(A); Q.__carry = A; P.objs = P.objs.filter(o => o !== A); A.__home = A.__home || P; }
+    merged++;
+  }
+  // devuelve cada tabla unida a la página donde empieza
+  for (const pg of pages) if (pg.__carry) { const A = pg.__carry; const home = A.__home; pg.objs = pg.objs.filter(o => o !== A); if (!home.objs.includes(A)) home.objs.push(A);
+    for (const o of pg.objs.filter(o => o.__move)) { delete o.__move; home.objs.push(o); } pg.objs = pg.objs.filter(o => !home.objs.includes(o)); delete pg.__carry; }
+  for (const pg of pages) for (const o of pg.objs) delete o.__move;
+  for (const pg of pages) { for (const o of pg.objs) delete o.__home; pg.objs.sort((a, b) => a.y0 - b.y0); }
+  return merged;
+}
 function dedupeHeaders(pages) {
   const isHeader = (r) => r.filter(Boolean).length >= 2 && !r.some(v => v && (looksNumeric(v) || looksDate(v)));
   const seen = new Set();
@@ -1143,6 +1778,17 @@ function buildSheetModel(objs, opts) {
       row++; cursor = o.y1;
     }
   }
+  // los números no se cortan ni se ven como "###": la columna se ensancha hasta que entren (merged no cuentan)
+  const inMerge = (r, c) => model.merges.some(m => r >= m[0] && r <= m[2] && c >= m[1] && c <= m[3] && m[3] > m[1]);
+  for (const [key, cell] of model.cells) {
+    const v = cell.val; if (!v || v.t !== "n" || !v.z || /[dmy]/i.test(v.z.replace(/"[^"]*"/g, ""))) continue;
+    const [r, c] = key.split(",").map(Number); if (inMerge(r, c)) continue;
+    const sz = (cell.style && cell.style.font && cell.style.font.size) || 10;
+    const intLen = String(Math.trunc(Math.abs(v.v))).length, decs = (/\.(0+)/.exec(v.z) || [, ""])[1].length;
+    const cur = (/^"([^"]*)"/.exec(v.z) || [, ""])[1].length;
+    const len = intLen + (/#,##0/.test(v.z) ? Math.floor((intLen - 1) / 3) : 0) + (decs ? decs + 1 : 0) + cur + (v.v < 0 ? 2 : 0);
+    model.colW[c] = Math.max(model.colW[c] || 0, len * sz * 0.58 + 8);
+  }
   model.nRows = row; model.nCols = model.colW.length;
   return model;
 }
@@ -1256,7 +1902,7 @@ async function toXlsx(result, opts) {
   const fmt = opts.num === "auto" ? detectNumFormat(result.pages) : opts.num;
   const sheets = [];
   const mo = { fmt, includeText: opts.includeText };
-  if (opts.layout === "page") result.pages.forEach((p, i) => sheets.push({ name: "Página " + (i + 1), model: buildSheetModel(p.objs, mo) }));
+  if (opts.layout === "page") result.pages.forEach((p, i) => { if (p.objs.length) sheets.push({ name: "Página " + (i + 1), model: buildSheetModel(p.objs, mo) }); });
   else if (opts.layout === "table") {
     let n = 0;
     for (const p of result.pages) for (const o of p.objs) if (o.kind !== "text") sheets.push({ name: "Tabla " + (++n), model: buildSheetModel([o], mo) });
@@ -1430,7 +2076,7 @@ async function run() {
         const ext = await extractTables(f, ui2, opts);
         ui2.status("Armando la planilla…");
         const r = await toXlsx(ext, { layout: $("#x-layout").value, num: $("#x-num").value, includeText: $("#x-text").checked, gridlines: $("#x-grid").checked });
-        const note = `${ext.gridCount} tabla(s) con cuadrícula detectada(s) · ${r.rows} renglones de tabla en ${r.sheets} hoja(s)` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") +
+        const note = `${ext.gridCount} tabla(s) con cuadrícula detectada(s) · ${r.rows} renglones de tabla en ${r.sheets} hoja(s)` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") + (ext.emptyPages && ext.emptyPages.length ? ` · se omitió la página ${ext.emptyPages.join(", ")} por no tener texto legible` : "") + (ext.mergedTables ? ` · ${ext.mergedTables} tabla(s) que seguían en la página siguiente se unieron` : "") +
           (($("#x-num").value === "auto") ? ` · números detectados como ${r.fmt === "es" ? "1.234,56" : "1,234.56"}` : "");
         addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa de «${esc(r.preview.name)}» tal como queda en Excel:</div>`,
           new Blob([r.bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), baseName(f.name) + ".xlsx",
@@ -1440,7 +2086,7 @@ async function run() {
         const ext = await extractTables(f, ui2, opts);
         const sepv = $("#c-sep").value;
         const r = toCsv(ext, { sep: sepv === "tab" ? "\t" : sepv, includeText: $("#c-text").checked, norm: $("#c-num").value === "norm" });
-        const note = `${r.rows} renglones` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "");
+        const note = `${r.rows} renglones` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") + (ext.emptyPages && ext.emptyPages.length ? ` · se omitió la página ${ext.emptyPages.join(", ")} por no tener texto legible` : "") + (ext.mergedTables ? ` · ${ext.mergedTables} tabla(s) que seguían en la página siguiente se unieron` : "");
         addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa:</div>`,
           new Blob([r.bytes], { type: "text/csv;charset=utf-8" }), baseName(f.name) + ".csv", previewRows(r.rowsPreview));
       }

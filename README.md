@@ -37,6 +37,6 @@ El resultado es reproducible: con los mismos archivos genera exactamente el mism
 
 ## Librerías de terceros
 
-pdf.js 6.5.438 (Mozilla, Apache 2.0) · Tesseract.js 7.0.0 y tesseract.js-core 6.1.2 (Project Naptha, Apache 2.0) · modelo de español `spa` 4.0.0_best_int (Google tessdata, Apache 2.0) · pdf-lib 1.17.1 (Andrew Dillon, MIT). El .xlsx se genera con código propio (sin SheetJS desde la versión 2).
+pdf.js 6.5.438 (Mozilla, Apache 2.0) · Tesseract.js 7.0.0 y tesseract.js-core 6.1.2 (Project Naptha, Apache 2.0) · modelo de español `spa` 4.0.0_best_int (Google tessdata, Apache 2.0) · pdf-lib 1.17.1 (Andrew Dillon, MIT). El .xlsx se genera con código propio (sin SheetJS desde la versión 2). La versión 3 mejora el OCR de tablas escaneadas , la 4 descarta texto sin sentido y firmas manuscritas, , la 5 une las tablas que siguen en otra página y la 6 mantiene las mismas columnas en todas las páginas.
 
 El detalle completo está en [docs/DOCUMENTACION.md](docs/DOCUMENTACION.md).

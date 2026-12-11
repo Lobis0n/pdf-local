@@ -1,6 +1,6 @@
 # Herramienta PDF local: documentación técnica
 
-**Archivo:** `Herramienta-PDF.html` (6,5 MB, un solo archivo) · **Versión 2**
+**Archivo:** `Herramienta-PDF.html` (6,5 MB, un solo archivo) · **Versión 6**
 **Fecha:** 11/12/2026
 **Navegador:** Firefox de los últimos años (necesita `DecompressionStream`, disponible desde Firefox 113)
 
@@ -130,4 +130,76 @@ La primera vez que usás OCR en cada sesión tarda unos segundos más, porque de
 6. En la hoja, cada tabla empieza en la columna A con los **anchos de columna y altos de fila** del PDF. Las líneas de cuadrícula de Excel quedan ocultas para que se vea como el original (se pueden activar en las opciones). La hoja queda configurada para imprimirse en el ancho de una página.
 7. En **PDFs escaneados**, antes del OCR se borran las líneas de la tabla y se invierten las celdas oscuras, para que el texto claro sobre fondo oscuro se pueda leer. El tamaño de letra y los colores se estiman a partir de la imagen.
 
-**Límites:** en tablas escaneadas, una línea muy tenue puede no detectarse y dos celdas pueden quedar combinadas. El OCR también puede confundir algún número, y en ese caso la celda queda como texto. Revisá siempre los totales.
+**Límites:** en tablas escaneadas, una línea muy tenue puede no detectarse y dos celdas pueden quedar combinadas. El OCR también puede confundir algún número, y en ese caso la celda queda como texto. Revisá siempre los totales. La versión 3 (sección 9) reduce mucho estos casos.
+
+
+## 9. OCR mejorado para tablas escaneadas (versión 3)
+
+En la versión 2 los errores del Excel venían sobre todo del OCR: un carácter mal leído rompía un número o hacía que dos columnas se juntaran. La versión 3 cambia la forma de leer las páginas escaneadas:
+
+1. **Enderezado:** se mide la inclinación del escaneo (hasta ±5°) y se endereza la página antes de leerla.
+2. **Fondo parejo:** se corrige la luz despareja, el papel amarillento y las sombras, para que el papel quede blanco y el texto negro.
+3. **Celdas oscuras:** las celdas con fondo oscuro se invierten y se les estira el contraste, para que el texto blanco se lea como texto negro sobre blanco.
+4. **Lectura celda por celda:** después de una primera lectura de la página entera, cada celda de la tabla se vuelve a leer sola, ampliada al doble si la letra es chica. Antes se limpian los restos de líneas del borde. En las columnas de importes solo se aceptan dígitos y signos (`0-9 . , - $ ( ) %`), así una "O" no se confunde con un "0" ni una "l" con un "1". Se queda la lectura que dé un número con formato válido o la de mayor confianza.
+5. **Limpieza de ruido:** se descartan las marcas sueltas que deja el escaneo ("—", "«", "_", letras sueltas de muy baja confianza) sin tocar comas, puntos ni signos de los importes.
+6. **Encabezados de dos niveles:** si el encabezado tiene dos filas de texto sin una línea visible entre ellas, se separan igual y se arman las celdas combinadas ("Primer trimestre" sobre "Unidades" e "Importe").
+7. **Formato:** el tamaño de letra se calcula por el alto real de los caracteres, la **negrita** se detecta por el grosor del trazo (fila por fila en las tablas), el texto claro sobre fondo oscuro queda blanco, y los fondos se comparan con el color del papel de esa zona de la página, para no confundir una sombra del escaneo con un fondo de celda.
+
+**Resultados medidos** con escaneos de prueba (150 y 300 ppp, torcidos, con ruido, compresión JPEG fuerte y luz despareja), comparando celda por celda con el contenido real:
+
+| Prueba | Versión 2 | Versión 3 |
+|---|---|---|
+| Tablas con formato, escaneo degradado (torcido 0,8°, ruido, luz despareja) | 57,5 % de celdas exactas, 11,9 % de caracteres errados | **100 %**, 0 % |
+| Tablas con formato, escaneo limpio | 93,2 %, 0,6 % | **100 %**, 0 % |
+| Resumen bancario, escaneo degradado | 100 %, 0 % | **100 %**, 0 % |
+
+**Límites que siguen:** el OCR no puede saber la tipografía original (se usa Arial) ni la cursiva. En escaneos en blanco y negro, un fondo gris muy claro puede no detectarse o aparecer en alguna celda que no lo tiene. El tiempo por página escaneada es mayor (cada celda se lee dos veces): unos segundos por tabla.
+
+
+## 10. Limpieza de texto sin sentido y de firmas (versión 4)
+
+En las páginas escaneadas, antes de armar el Excel o el CSV:
+
+1. **Cada palabra leída se evalúa:** se conserva si puede ser una palabra real (con vocales, sin cinco consonantes seguidas, con mayúsculas normales), una sigla, un número, un importe, una fecha, un código (A100) o un signo habitual ($, %, N°), y si el OCR tiene una confianza razonable. Las letras sueltas necesitan confianza alta.
+2. **Líneas, filas y tablas:** se quitan los renglones de texto sin al menos una palabra de 3 letras o un número de 2 cifras, o con baja confianza. Las "tablas" casi vacías y llenas de signos (manchas, fotos o sellos leídos como texto) se descartan enteras.
+3. **Hojas:** si una página escaneada queda sin texto legible, no se crea su hoja ni sus renglones en el CSV, y la herramienta avisa qué página omitió.
+4. **Firmas manuscritas:** se busca el rótulo "Firma", "Aclaración", "Sello" o "Firma y aclaración". Se descartan el garabato y la línea de firma de arriba, el rótulo, la aclaración (el nombre del firmante) en el mismo renglón y el nombre impreso debajo de "Firma". En las tablas que tienen una columna "Firma" o "Aclaración", esa columna queda vacía y se conserva el encabezado.
+5. Lo que no se toca: las páginas con texto digital (no escaneadas) y las tablas cuyas celdas tienen datos legibles.
+
+**Pruebas:** un acta escaneada con tabla y columna de firmas, dos firmas con aclaración manuscrita y un sello, más una página de manchas y garabatos. En el resultado no quedó ninguna firma, aclaración ni signo suelto, y la página de manchas se omitió. Las pruebas de la versión 3 siguen en 100 % de celdas exactas.
+
+**Límites:** una firma sin rótulo "Firma"/"Aclaración" cerca se descarta solo si el OCR la lee como texto sin sentido, que es lo habitual. Si una aclaración se escribió con letra de imprenta muy clara y sin rótulo, puede quedar como texto.
+
+
+## 11. Tablas que siguen en otra página y limpieza más estricta (versión 5)
+
+**Tablas partidas entre páginas.** Si una tabla termina al pie de una página y la siguiente página empieza con una tabla igual, se unen en una sola. Se consideran la misma tabla cuando:
+- entre las dos partes solo hay pies o encabezados de página ("Página 1 de 2", el membrete o el título repetido),
+- tienen la misma cantidad de columnas, y
+- las columnas están alineadas o la segunda parte repite el mismo encabezado.
+
+El encabezado repetido se quita, y también los números de página que quedaban en medio. Si la página siguiente solo tenía la continuación y el membrete, no genera una hoja aparte. Funciona en PDFs digitales y escaneados, y también si la tabla ocupa tres o más páginas. La herramienta avisa cuántas tablas unió.
+
+**Limpieza más estricta:**
+- En cada columna de una tabla, las celdas que solo tienen letras o signos sueltos se vacían. Se conservan los números, las fechas y el guion "-". Si toda la columna es de marcas (por ejemplo "X" o "S/N"), se respeta.
+- Las palabras que no pueden ser reales se descartan aunque el OCR diga que está seguro, salvo que tengan 4 o más letras y una confianza muy alta.
+- En PDFs digitales se quitan los caracteres de control, los de uso privado (íconos y casillas de la fuente) y el carácter "�".
+- **Capa de texto mala:** algunos PDFs escaneados ya traen un OCR viejo de mala calidad, o una fuente sin tabla de caracteres, y por eso el texto que contienen es basura. Si la mayoría del texto de una página no forma palabras ni números, la herramienta lo ignora y vuelve a leer la página con su propio OCR.
+
+**Pruebas:** una nómina de 70 filas en 3 páginas (digital) que quedó en una tabla de 71 filas, la misma nómina escaneada en 2 páginas (59 filas, todas iguales a la digital) y un resumen bancario de 2 páginas. También un escaneo con una capa de texto basura invisible: la herramienta la detectó, volvió a leer la página y obtuvo 98,6 % de celdas exactas. Las pruebas anteriores siguen en 100 %.
+
+
+## 12. Columnas firmes y tablas iguales entre páginas (versión 6)
+
+Motivo: en un informe real, la página 1 salía con 8 columnas y la página 2 con 6, así que los importes quedaban en columnas distintas y la tabla no se unía.
+
+1. **No se inventan columnas.** Antes, si dentro de una celda había un espacio grande (por ejemplo "500 MG + CLAVULA..."), a veces se creaba una columna extra. Ahora una columna nueva sin línea solo se crea si la separación se repite en la mayoría de las filas, ningún texto la cruza y no está junto a "+", "/", "&", "=" o "-".
+2. **Texto que cruza una línea.** Si el PDF guarda dos valores de celdas vecinas como un solo texto ("340,00 6.800.000,00"), se corta en la línea de la tabla y cada valor va a su celda.
+3. **Importes en su columna.** En una fila combinada ("TOTAL ...... 26.571.025,50"), el importe va a la columna en la que termina, la misma de los demás totales. Un importe alineado a la derecha que pisa la línea de la izquierda queda en la columna donde termina.
+4. **Trazos de letras que parecían líneas.** Se ignoran las "líneas" que en realidad son parte de un texto (XXXX, guiones bajos), que partían una fila en dos.
+5. **Tablas iguales en distintas páginas.** Cuando una tabla tiene la misma posición y ancho que otra de una página anterior, se usan las mismas columnas, aunque falte alguna línea. En los escaneos se iguala también el grosor de los bordes, la alineación, el alto de las filas y el tamaño de letra.
+6. **Notas al pie.** Si la última página solo tiene el final de la tabla y una nota, la nota queda debajo de la tabla unida y no genera una hoja aparte.
+7. **Ancho para los números.** Cada columna se ensancha lo necesario para que los importes no se vean como "###".
+8. **Signos.** El OCR conserva "+", "=", "/", "&", "%" y "($)", y quitar una marca suelta ya no parte la frase en dos columnas ("Agua + luz + gas" queda en una sola celda).
+
+**Prueba:** un informe de preadjudicación armado con la misma estructura del ejemplo (encabezado en dos niveles, descripciones en varias líneas con "+", 33 renglones en 3 páginas, fila TOTAL y nota al pie). En la versión digital y en la escaneada sale una sola tabla de 6 columnas, con Unitario y Total siempre en la misma columna. Las pruebas anteriores siguen en 100 %.
