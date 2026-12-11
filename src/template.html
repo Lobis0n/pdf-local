@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src blob: data:; img-src blob: data:; font-src blob: data:; style-src 'unsafe-inline'; media-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Herramienta PDF local</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1d2433;--muted:#5c667a;--line:#dfe3ea;--acc:#1f5fbf;--acc2:#e8f0fc;--ok:#1d7a46;--err:#b3261e}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:#14213d;color:#fff;padding:18px 24px}
+header h1{margin:0;font-size:21px;font-weight:600}
+header p{margin:4px 0 0;color:#c9d3e6;font-size:13.5px}
+main{max-width:980px;margin:0 auto;padding:20px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.tab{border:1px solid var(--line);background:var(--card);padding:9px 14px;border-radius:8px;cursor:pointer;font:inherit;color:var(--ink)}
+.tab[aria-selected=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:16px}
+.card h2{margin:0 0 4px;font-size:18px}
+.desc{color:var(--muted);margin:0 0 14px}
+.drop{border:2px dashed #b8c2d3;border-radius:10px;padding:22px;text-align:center;cursor:pointer;background:#fafbfc}
+.drop.over{border-color:var(--acc);background:var(--acc2)}
+.drop strong{color:var(--acc)}
+.files{margin:10px 0 0;padding:0;list-style:none;font-size:14px}
+.files li{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding:4px 2px}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px 22px;margin:16px 0}
+.opts label{display:block;font-size:14px}
+.opts .hint{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+select,input[type=number]{font:inherit;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button.go{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 20px;font:inherit;font-weight:600;cursor:pointer}
+button.go:disabled{opacity:.5;cursor:default}
+button.sec{background:#fff;border:1px solid var(--line);border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
+.prog{margin-top:14px;display:none}
+.bar{height:10px;background:#e7eaf0;border-radius:6px;overflow:hidden}
+.bar>div{height:100%;width:0;background:var(--acc);transition:width .2s}
+.status{font-size:13.5px;color:var(--muted);margin-top:6px;min-height:20px}
+.results{margin-top:14px}
+.res{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:8px;background:#fbfcfd}
+.res.ok{border-left:4px solid var(--ok)}
+.res.err{border-left:4px solid var(--err);color:var(--err)}
+.res a.dl{display:inline-block;margin-top:6px;background:var(--ok);color:#fff;text-decoration:none;padding:6px 12px;border-radius:6px;font-weight:600}
+.res .meta{font-size:13px;color:var(--muted)}
+.preview{max-height:340px;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.preview table{border-collapse:collapse;font-size:12.5px}
+.preview td{border:1px solid #e3e6ec;padding:2px 6px;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis}
+.preview td.n{text-align:right;color:#0b4f9c}
+.preview tr.t td{color:var(--muted);font-style:italic}
+footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 30px}
+.hidden{display:none}
+.badge{display:inline-block;background:var(--acc2);color:var(--acc);border-radius:20px;padding:2px 10px;font-size:12.5px;margin-left:6px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Herramienta PDF local</h1>
+  <p>Todo se procesa en esta computadora, dentro de Firefox. Ningún archivo sale de tu equipo y la página no usa internet.</p>
+</header>
+<main>
+  <nav class="tabs" role="tablist">
+    <button class="tab" role="tab" data-tab="ocr" aria-selected="true">1. OCR (texto seleccionable)</button>
+    <button class="tab" role="tab" data-tab="compress" aria-selected="false">2. Achicar PDF para imprimir</button>
+    <button class="tab" role="tab" data-tab="xlsx" aria-selected="false">3. PDF a Excel (.xlsx)</button>
+    <button class="tab" role="tab" data-tab="csv" aria-selected="false">4. PDF a CSV</button>
+  </nav>
+
+  <section class="card" id="panel">
+    <h2 id="p-title"></h2>
+    <p class="desc" id="p-desc"></p>
+    <div class="drop" id="drop" tabindex="0">
+      <div><strong>Hacé clic para elegir PDFs</strong> o arrastralos acá</div>
+      <div class="hint" style="font-size:13px;color:var(--muted)">Podés elegir varios archivos a la vez</div>
+      <input type="file" id="file" accept="application/pdf,.pdf" multiple class="hidden">
+    </div>
+    <ul class="files" id="files"></ul>
+
+    <!-- Opciones OCR -->
+    <div class="opts" data-for="ocr">
+      <label>Calidad del reconocimiento
+        <select id="ocr-dpi"><option value="300" selected>Alta (300 ppp), recomendada</option><option value="400">Máxima (400 ppp), más lenta</option><option value="200">Rápida (200 ppp)</option></select>
+        <span class="hint">Más resolución suele dar menos errores en letra chica.</span></label>
+      <label><input type="checkbox" id="ocr-skip" checked> Saltear páginas que ya tienen texto
+        <span class="hint">Evita duplicar texto en PDFs que ya tienen OCR en algunas páginas.</span></label>
+      <label><input type="checkbox" id="ocr-rotate" checked> Detectar páginas escaneadas giradas
+        <span class="hint">Si una página no se lee bien, prueba girarla 90°, 180° y 270°.</span></label>
+      <label><input type="checkbox" id="ocr-compress"> Además achicar el archivo
+        <span class="hint">Reconvierte las imágenes a 200 ppp. El texto queda seleccionable igual.</span></label>
+    </div>
+
+    <!-- Opciones Comprimir -->
+    <div class="opts" data-for="compress">
+      <label>Resolución de salida
+        <select id="cmp-dpi"><option value="100">100 ppp (mínimo peso)</option><option value="150" selected>150 ppp (recomendado para imprimir)</option><option value="200">200 ppp (más nítido)</option><option value="300">300 ppp (alta calidad)</option></select></label>
+      <label>Color
+        <select id="cmp-color"><option value="color">Color</option><option value="gray" selected>Escala de grises (más liviano)</option></select>
+        <span class="hint">Si vas a imprimir en blanco y negro, grises da archivos más chicos.</span></label>
+      <label>Calidad JPEG
+        <select id="cmp-q"><option value="0.6">Media (más liviano)</option><option value="0.75" selected>Buena</option><option value="0.88">Muy buena</option></select></label>
+      <label><input type="checkbox" id="cmp-ocr"> Mantener el texto seleccionable (aplica OCR)
+        <span class="hint">Al achicar, cada página se convierte en imagen. Con esta opción se le vuelve a agregar el texto. Es más lento.</span></label>
+    </div>
+
+    <!-- Opciones XLSX -->
+    <div class="opts" data-for="xlsx">
+      <label>Organización de las hojas
+        <select id="x-layout"><option value="page" selected>Una hoja por página</option><option value="one">Todo en una sola hoja</option><option value="table">Una hoja por tabla detectada</option></select></label>
+      <label>Formato de los números en el PDF
+        <select id="x-num"><option value="auto" selected>Detectar automáticamente</option><option value="es">1.234,56 (Argentina/España)</option><option value="en">1,234.56 (EE.UU.)</option><option value="text">No convertir, dejar como texto</option></select>
+        <span class="hint">Los importes y fechas se guardan como números y fechas reales para poder sumar y filtrar.</span></label>
+      <label><input type="checkbox" id="x-text" checked> Incluir el texto que no forma parte de tablas</label>
+      <label><input type="checkbox" id="x-merge"> Unir descripciones partidas en varias líneas
+        <span class="hint">Útil en resúmenes bancarios donde una descripción ocupa dos renglones.</span></label>
+      <label><input type="checkbox" id="x-dedupe" checked> Quitar encabezados de tabla repetidos en cada página</label>
+      <label>Separación mínima entre columnas
+        <select id="x-gap"><option value="0.45">Estrecha (columnas muy juntas)</option><option value="0.7" selected>Normal</option><option value="1.1">Amplia (si separa palabras de más)</option></select></label>
+    </div>
+
+    <!-- Opciones CSV -->
+    <div class="opts" data-for="csv">
+      <label>Separador de columnas
+        <select id="c-sep"><option value=";" selected>Punto y coma ( ; ) — Excel en español</option><option value=",">Coma ( , )</option><option value="tab">Tabulación</option></select></label>
+      <label>Números
+        <select id="c-num"><option value="keep" selected>Dejar como figuran en el PDF</option><option value="norm">Normalizar (1234.56, sin separador de miles)</option></select></label>
+      <label><input type="checkbox" id="c-text"> Incluir el texto que no forma parte de tablas
+        <span class="hint">Desmarcado, el CSV contiene solo los renglones de las tablas.</span></label>
+      <label><input type="checkbox" id="c-merge"> Unir descripciones partidas en varias líneas</label>
+      <label><input type="checkbox" id="c-dedupe" checked> Quitar encabezados de tabla repetidos</label>
+      <label>Separación mínima entre columnas
+        <select id="c-gap"><option value="0.45">Estrecha</option><option value="0.7" selected>Normal</option><option value="1.1">Amplia</option></select></label>
+    </div>
+
+    <div class="row">
+      <button class="go" id="go" disabled>Procesar</button>
+      <button class="sec hidden" id="cancel">Cancelar</button>
+    </div>
+    <div class="prog" id="prog"><div class="bar"><div id="bar"></div></div><div class="status" id="status"></div></div>
+    <div class="results" id="results"></div>
+  </section>
+
+  <section class="card">
+    <h2>Cómo funciona</h2>
+    <ul class="desc" style="margin:0;padding-left:18px">
+      <li><b>OCR:</b> reconoce el texto de cada página escaneada con el motor Tesseract (modelo en español) y lo agrega como capa invisible sobre la imagen original. El PDF se ve igual, pero podés seleccionar, copiar y buscar texto.</li>
+      <li><b>Achicar:</b> convierte cada página en una imagen optimizada a la resolución elegida. Las impresoras procesan estos archivos mucho más rápido porque no tienen que interpretar imágenes gigantes, transparencias ni dibujos complejos.</li>
+      <li><b>Excel y CSV:</b> lee la posición de cada palabra en la página, detecta renglones y columnas, y arma tablas. Si el PDF es escaneado (sin texto), primero aplica OCR automáticamente.</li>
+    </ul>
+  </section>
+</main>
+<footer>Librerías incluidas: pdf.js (Apache 2.0), Tesseract.js y tesseract (Apache 2.0), pdf-lib (MIT), SheetJS Community (Apache 2.0). Funciona sin conexión.</footer>
+
+<!--ASSETS-->
+
+<script>
+"use strict";
+const MANIFEST = /*MANIFEST*/{};
+const $ = (s) => document.querySelector(s);
+
+/* ---------- Carga de recursos embebidos ---------- */
+function b64ToBytes(b64) {
+  if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(b64);
+  const bin = atob(b64); const a = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return a;
+}
+function assetB64(id) {
+  const el = document.getElementById("asset-" + id);
+  if (!el) throw new Error("Falta el recurso interno " + id);
+  return el.textContent.replace(/\s+/g, "");
+}
+async function gunzip(bytes) {
+  const s = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+const _assetCache = new Map();
+function assetBytes(id) {
+  if (!_assetCache.has(id)) _assetCache.set(id, gunzip(b64ToBytes(assetB64(id))));
+  return _assetCache.get(id);
+}
+async function assetText(id) { return new TextDecoder().decode(await assetBytes(id)); }
+async function assetURL(id) { return URL.createObjectURL(new Blob([await assetBytes(id)], { type: "text/javascript" })); }
+function loadScript(url) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script"); s.src = url;
+    s.onload = res; s.onerror = () => rej(new Error("No se pudo cargar una librería interna"));
+    document.head.appendChild(s);
+  });
+}
+
+let _pdfjs, _pdflib, _xlsx, _tessLib;
+function getPdfjs() {
+  return _pdfjs ??= (async () => {
+    const lib = await import(await assetURL("pdfjs"));
+    lib.GlobalWorkerOptions.workerSrc = await assetURL("pdfjsworker");
+    return lib;
+  })();
+}
+function getPdfLib() { return _pdflib ??= assetURL("pdflib").then(loadScript).then(() => window.PDFLib); }
+function getXLSX() { return _xlsx ??= assetURL("xlsx").then(loadScript).then(() => window.XLSX); }
+
+class EmbeddedDataFactory {
+  constructor() {}
+  async fetch({ kind, filename }) {
+    const id = (MANIFEST[kind] || {})[filename];
+    if (!id) throw new Error("Recurso no incluido: " + filename);
+    return new Uint8Array(await assetBytes(id));
+  }
+}
+
+async function openPdf(bytes, name) {
+  const pdfjs = await getPdfjs();
+  const params = {
+    data: bytes.slice(), BinaryDataFactory: EmbeddedDataFactory, useWorkerFetch: false,
+    standardFontDataUrl: "embedded/", wasmUrl: "embedded/", cMapUrl: "embedded/",
+    isEvalSupported: false, enableXfa: false, disableFontFace: false, verbosity: 0,
+  };
+  let password;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await pdfjs.getDocument({ ...params, data: bytes.slice(), password }).promise;
+    } catch (e) {
+      if (e && e.name === "PasswordException") {
+        password = prompt((attempt ? "Contraseña incorrecta. " : "") + `"${name}" está protegido. Ingresá la contraseña:`);
+        if (password === null) throw new Error("El PDF tiene contraseña y no se ingresó.");
+        continue;
+      }
+      throw new Error("No se pudo abrir el PDF: " + (e && e.message ? e.message : e));
+    }
+  }
+  throw new Error("Contraseña incorrecta.");
+}
+
+/* ---------- Motor de OCR ---------- */
+let _ocr = null;
+async function getOcr(onStatus) {
+  if (_ocr) return _ocr;
+  onStatus("Preparando el motor de OCR (la primera vez tarda unos segundos)…");
+  if (!_tessLib) { await loadScript(await assetURL("tesseract")); _tessLib = window.Tesseract; }
+  const [core, worker] = await Promise.all([assetText("tesscore"), assetText("tessworker")]);
+  const prelude =
+    "self.__SPA=" + JSON.stringify(assetB64("spa")) + ";\n" +
+    "(function(){var of=self.fetch;self.fetch=function(u,o){var s=String(u&&u.url||u);" +
+    "if(/spa\\.traineddata(\\.gz)?$/.test(s)){var b=atob(self.__SPA),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);" +
+    "return Promise.resolve(new Response(a,{status:200}));}return of.apply(self,arguments);};})();\n";
+  const workerURL = URL.createObjectURL(new Blob([prelude, core, "\n;\n", worker], { type: "text/javascript" }));
+  const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
+  const scheduler = _tessLib.createScheduler();
+  for (let i = 0; i < n; i++) {
+    onStatus(`Preparando el motor de OCR (${i + 1} de ${n})…`);
+    const w = await _tessLib.createWorker("spa", 1, {
+      workerPath: workerURL, workerBlobURL: false, corePath: "embedded/tesseract-core-simd-lstm.wasm.js",
+      langPath: "embedded", cacheMethod: "none", gzip: true,
+    });
+    await w.setParameters({ preserve_interword_spaces: "1" });
+    scheduler.addWorker(w);
+  }
+  _ocr = { scheduler, n };
+  return _ocr;
+}
+async function ocrCanvas(canvas, dpi, { pdf = false, blocks = false } = {}) {
+  const { scheduler } = await getOcr(() => {});
+  const r = await scheduler.addJob("recognize", canvas,
+    { user_defined_dpi: String(dpi), pdfTitle: "OCR", pdfTextOnly: true },
+    { text: true, pdf, blocks });
+  return r.data;
+}
+function rotateCanvas(src, k) { // k = giros de 90° en sentido horario
+  if (!k) return src;
+  const c = document.createElement("canvas");
+  const swap = k % 2 === 1;
+  c.width = swap ? src.height : src.width; c.height = swap ? src.width : src.height;
+  const ctx = c.getContext("2d");
+  ctx.translate(c.width / 2, c.height / 2); ctx.rotate(k * Math.PI / 2);
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  return c;
+}
+function countWords(text) { return (text.match(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]{3,}/g) || []).length; }
+/* OCR con detección de orientación: devuelve {data, k} */
+async function ocrBest(canvas, dpi, opts, tryRotate) {
+  let data = await ocrCanvas(canvas, dpi, opts);
+  let best = { data, k: 0, score: data.confidence * Math.log(2 + countWords(data.text || "")) };
+  if (tryRotate && (data.confidence < 55 || countWords(data.text || "") < 5)) {
+    const small = scaleCanvas(canvas, 0.5);
+    let bestK = 0, bestS = -1;
+    for (const k of [0, 1, 2, 3]) {
+      const d = await ocrCanvas(rotateCanvas(small, k), dpi / 2, {});
+      const s = d.confidence * Math.log(2 + countWords(d.text || ""));
+      if (s > bestS) { bestS = s; bestK = k; }
+    }
+    if (bestK !== 0) {
+      const d = await ocrCanvas(rotateCanvas(canvas, bestK), dpi, opts);
+      const s = d.confidence * Math.log(2 + countWords(d.text || ""));
+      if (s > best.score) best = { data: d, k: bestK, score: s };
+    }
+  }
+  return best;
+}
+function cloneCanvas(src) { const c = document.createElement("canvas"); c.width = src.width; c.height = src.height; c.getContext("2d").drawImage(src, 0, 0); return c; }
+function scaleCanvas(src, f, gray) {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(src.width * f)); c.height = Math.max(1, Math.round(src.height * f));
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+  if (gray) ctx.filter = "grayscale(1)";
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+
+/* Limpia puntos aislados (polvo del escaneo) que el OCR confunde con signos */
+function despeckle(canvas) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const W = canvas.width, H = canvas.height;
+  const img = ctx.getImageData(0, 0, W, H); const d = img.data;
+  const g = new Uint8Array(W * H);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+  const T = 170; let changed = 0;
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const k = y * W + x; if (g[k] >= T) continue;
+      // cuenta vecinos oscuros en 3x3
+      let n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if ((dx || dy) && g[k + dy * W + dx] < T) n++;
+      if (n <= 1) { const i = k * 4; d[i] = d[i + 1] = d[i + 2] = 255; changed++; }
+    }
+  }
+  if (changed) ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/* ---------- Render de páginas ---------- */
+const MAX_PIXELS = 40e6;
+async function renderPage(page, dpi) {
+  let scale = dpi / 72;
+  let vp = page.getViewport({ scale });
+  if (vp.width * vp.height > MAX_PIXELS) {
+    scale *= Math.sqrt(MAX_PIXELS / (vp.width * vp.height));
+    vp = page.getViewport({ scale });
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(vp.width); canvas.height = Math.ceil(vp.height);
+  const ctx = canvas.getContext("2d", { alpha: false });
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, canvas, viewport: vp, intent: "print", background: "#ffffff" }).promise;
+  return { canvas, dpi: scale * 72 };
+}
+async function pageHasText(page) {
+  const tc = await page.getTextContent();
+  let n = 0; for (const it of tc.items) n += (it.str || "").replace(/\s/g, "").length;
+  return n >= 20;
+}
+function canvasToJpeg(canvas, q) {
+  return new Promise((res, rej) => canvas.toBlob(b => b ? b.arrayBuffer().then(x => res(new Uint8Array(x))) : rej(new Error("No se pudo generar la imagen")), "image/jpeg", q));
+}
+
+/* Superpone la capa de texto invisible del OCR sobre una página de pdf-lib.
+   box = [x0,y0,x1,y1] (espacio de la página sin rotar), rot = rotación visual total (0/90/180/270). */
+async function overlayText(outDoc, outPage, textPdfBytes, box, rot) {
+  const { degrees } = await getPdfLib();
+  const [emb] = await outDoc.embedPdf(textPdfBytes, [0]);
+  const [x0, y0, x1, y1] = box; const w = x1 - x0, h = y1 - y0;
+  rot = ((rot % 360) + 360) % 360;
+  const swap = rot % 180 !== 0;
+  const dw = swap ? h : w, dh = swap ? w : h;
+  const pos = { 0: [x0, y0], 90: [x0 + w, y0], 180: [x0 + w, y0 + h], 270: [x0, y0 + h] }[rot];
+  outPage.drawPage(emb, { x: pos[0], y: pos[1], width: dw, height: dh, rotate: degrees(rot) });
+}
+
+/* ---------- Proceso: OCR y compresión ---------- */
+async function processPdfImages(file, mode, ui) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const doc = await openPdf(bytes, file.name);
+  const { PDFDocument } = await getPdfLib();
+  const doOcr = mode === "ocr" || $("#cmp-ocr").checked;
+  const compress = mode === "compress" || $("#ocr-compress").checked;
+  const ocrDpi = mode === "ocr" ? +$("#ocr-dpi").value : 300;
+  const outDpi = mode === "compress" ? +$("#cmp-dpi").value : 200;
+  const gray = mode === "compress" ? $("#cmp-color").value === "gray" : false;
+  const quality = mode === "compress" ? +$("#cmp-q").value : 0.8;
+  const skipText = mode === "ocr" && $("#ocr-skip").checked && !compress;
+  const tryRotate = mode === "ocr" ? $("#ocr-rotate").checked : true;
+
+  let outDoc, encrypted = false;
+  if (!compress) {
+    try { outDoc = await PDFDocument.load(bytes, { updateMetadata: false }); }
+    catch (e) { encrypted = true; }
+    if (encrypted) throw new Error("Este PDF está protegido contra modificaciones. Usá la opción “Además achicar el archivo”, que genera un PDF nuevo.");
+  } else {
+    outDoc = await PDFDocument.create();
+  }
+  if (doOcr) await getOcr(ui.status);
+
+  const N = doc.numPages; let skipped = 0, rotated = 0, confSum = 0, confN = 0;
+  const pending = []; const parallel = doOcr ? (_ocr ? _ocr.n : 1) : 1;
+  let done = 0;
+  const tick = () => { done++; ui.progress(done / N, `Página ${done} de ${N}`); };
+
+  async function handle(i, page, rendered) {
+    const view = page.view, rot = page.rotate;
+    let ocrRes = null;
+    if (rendered && doOcr) ocrRes = await ocrBest(despeckle(cloneCanvas(rendered.canvas)), rendered.dpi, { pdf: true }, tryRotate);
+    if (ocrRes) { confSum += ocrRes.data.confidence; confN++; if (ocrRes.k) rotated++; }
+    if (compress) {
+      const vp1 = page.getViewport({ scale: 1 });
+      const pw = vp1.width, ph = vp1.height;
+      const img = scaleCanvas(rendered.canvas, outDpi / rendered.dpi, gray);
+      const jpg = await canvasToJpeg(img, quality);
+      return { i, apply: async () => {
+        const p = outDoc.addPage([pw, ph]);
+        const e = await outDoc.embedJpg(jpg);
+        p.drawImage(e, { x: 0, y: 0, width: pw, height: ph });
+        if (ocrRes && ocrRes.data.pdf && (ocrRes.data.text || "").trim())
+          await overlayText(outDoc, p, new Uint8Array(ocrRes.data.pdf), [0, 0, pw, ph], ocrRes.k * 90);
+      }};
+    }
+    return { i, apply: async () => {
+      if (ocrRes && ocrRes.data.pdf && (ocrRes.data.text || "").trim())
+        await overlayText(outDoc, outDoc.getPage(i), new Uint8Array(ocrRes.data.pdf), view, rot + ocrRes.k * 90);
+    }};
+  }
+
+  // Las páginas se reconocen en paralelo, pero se agregan al PDF final en orden.
+  const results = new Array(N); let nextApply = 0; let chain = Promise.resolve(); let failure = null;
+  const flush = () => (chain = chain.then(async () => {
+    while (nextApply < N && results[nextApply]) { await results[nextApply].apply(); results[nextApply] = null; nextApply++; }
+  }));
+  const inflight = new Set();
+  for (let i = 0; i < N; i++) {
+    if (ui.cancelled()) throw new Error("Cancelado");
+    if (failure) throw failure;
+    const page = await doc.getPage(i + 1);
+    let rendered = null;
+    if (skipText && await pageHasText(page)) { skipped++; }
+    else rendered = await renderPage(page, doOcr ? ocrDpi : outDpi);
+    const p = handle(i, page, rendered)
+      .then(r => { results[r.i] = r; tick(); return flush(); })
+      .catch(e => { failure = failure || e; })
+      .finally(() => inflight.delete(p));
+    inflight.add(p);
+    while (inflight.size >= parallel) await Promise.race(inflight);
+  }
+  await Promise.all(inflight);
+  if (failure) throw failure;
+  await flush();
+  if (ui.cancelled()) throw new Error("Cancelado");
+  await (doc.loadingTask ? doc.loadingTask.destroy() : doc.cleanup());
+  ui.status("Guardando el PDF…");
+  const out = await outDoc.save({ useObjectStreams: true });
+  const notes = [];
+  if (doOcr) notes.push(confN ? `Precisión estimada del OCR: ${Math.round(confSum / confN)}%` : "No había páginas para reconocer.");
+  if (skipped) notes.push(`${skipped} página(s) ya tenían texto y se dejaron como estaban.`);
+  if (rotated) notes.push(`${rotated} página(s) estaban giradas y se leyeron en la orientación correcta.`);
+  return { bytes: out, notes, inSize: bytes.length };
+}
+
+/* ---------- Extracción de tablas ---------- */
+function splitItem(str, x0, w, h, top, bottom, out) {
+  // separa un fragmento de texto en partes cuando contiene 2 o más espacios seguidos
+  const len = str.length || 1; const cw = w / len;
+  const re = /\S+(?: \S+)*/g; let m;
+  while ((m = re.exec(str))) {
+    out.push({ x0: x0 + m.index * cw, x1: x0 + (m.index + m[0].length) * cw, top, bottom, h, text: m[0] });
+  }
+}
+async function itemsFromPage(page, pdfjs) {
+  const vp = page.getViewport({ scale: 1 });
+  const tc = await page.getTextContent();
+  const out = [];
+  for (const it of tc.items) {
+    if (!it.str || !it.str.trim()) continue;
+    const t = pdfjs.Util.transform(vp.transform, it.transform);
+    const fh = Math.hypot(t[2], t[3]) || Math.hypot(t[0], t[1]) || 10;
+    const ang = Math.atan2(t[1], t[0]);
+    if (Math.abs(ang) > 0.2) continue; // texto vertical o inclinado (sellos, márgenes)
+    const w = it.width * vp.scale || fh * it.str.length * 0.5;
+    splitItem(it.str.replace(/\s/g, " "), t[4], w, fh, t[5] - fh * 0.8, t[5], out);
+  }
+  return { items: out, width: vp.width, height: vp.height };
+}
+function itemsFromOcr(data, dpiScale) {
+  const out = [];
+  for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
+    const lh = (l.bbox.y1 - l.bbox.y0) / dpiScale;
+    for (const w of l.words || []) {
+      if (!w.text || !w.text.trim()) continue;
+      const bb = w.bbox;
+      out.push({ x0: bb.x0 / dpiScale, x1: bb.x1 / dpiScale, top: bb.y0 / dpiScale, bottom: bb.y1 / dpiScale, h: Math.max(lh, (bb.y1 - bb.y0) / dpiScale) * 1.1, text: w.text.trim() });
+    }
+  }
+  return out;
+}
+function median(a) { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; }
+
+function buildLines(items, gapFactor) {
+  items.sort((a, b) => (a.top + a.bottom) / 2 - (b.top + b.bottom) / 2);
+  const lines = [];
+  for (const it of items) {
+    const mid = (it.top + it.bottom) / 2;
+    let line = null;
+    for (let k = lines.length - 1; k >= Math.max(0, lines.length - 3); k--) {
+      const L = lines[k];
+      if (Math.abs(mid - L.mid) < 0.45 * Math.min(L.h, it.h) + 0.5) { line = L; break; }
+    }
+    if (!line) { line = { items: [], mid, h: it.h, top: it.top, bottom: it.bottom }; lines.push(line); }
+    line.items.push(it);
+    const n = line.items.length;
+    line.mid = (line.mid * (n - 1) + mid) / n; line.h = Math.max(line.h, it.h);
+    line.top = Math.min(line.top, it.top); line.bottom = Math.max(line.bottom, it.bottom);
+  }
+  lines.sort((a, b) => a.mid - b.mid);
+  for (const L of lines) {
+    L.items.sort((a, b) => a.x0 - b.x0);
+    const hh = median(L.items.map(i => i.h)) || L.h;
+    const segs = [];
+    for (const it of L.items) {
+      const s = segs[segs.length - 1];
+      const gap = s ? it.x0 - s.x1 : Infinity;
+      if (s && gap < gapFactor * hh) {
+        s.text += (gap > 0.12 * hh && !s.text.endsWith(" ") ? " " : "") + it.text;
+        s.x1 = Math.max(s.x1, it.x1);
+      } else segs.push({ x0: it.x0, x1: it.x1, text: it.text });
+    }
+    for (const s of segs) s.text = s.text.replace(/\s+/g, " ").trim();
+    L.segs = segs.filter(s => s.text);
+  }
+  return lines.filter(L => L.segs.length);
+}
+
+function columnsFor(lines, width) {
+  const multi = lines.filter(L => L.segs.length >= 2);
+  const W = Math.ceil(width) + 2;
+  const cov = new Uint16Array(W);
+  for (const L of multi) for (const s of L.segs) {
+    for (let x = Math.max(0, Math.floor(s.x0)); x <= Math.min(W - 1, Math.ceil(s.x1)); x++) cov[x]++;
+  }
+  const thr = Math.floor(multi.length * 0.08);
+  let first = 0, last = W - 1;
+  while (first < W && cov[first] <= thr) first++;
+  while (last > 0 && cov[last] <= thr) last--;
+  const bounds = [];
+  let x = first;
+  while (x <= last) {
+    if (cov[x] <= thr) { const s = x; while (x <= last && cov[x] <= thr) x++; bounds.push((s + x) / 2); }
+    else x++;
+  }
+  return bounds; // límites entre columnas
+}
+function colIndex(bounds, s) {
+  const c = (s.x0 + s.x1) / 2; let i = 0;
+  while (i < bounds.length && c > bounds[i]) i++;
+  return i;
+}
+
+function looksNumeric(s) { return /^[-+(]?\s*[$€]?\s*[\d.,]+\s*[%)-]?$/.test(s) && /\d/.test(s); }
+function looksDate(s) { return /^\d{1,2}[\/.-]\d{1,2}([\/.-]\d{2,4})?$/.test(s); }
+
+/* Devuelve bloques: {type:'table', rows:[[...]]} | {type:'text', text} */
+function blocksFromLines(lines, width, opts) {
+  const blocks = []; let region = null; let pend = [];
+  const closeRegion = () => {
+    if (region) { blocks.push({ type: "region", lines: region }); region = null; }
+    for (const L of pend) blocks.push({ type: "text", text: L.segs.map(s => s.text).join(" "), line: L });
+    pend = [];
+  };
+  let prev = null;
+  for (const L of lines) {
+    const bigGap = prev && (L.top - prev.bottom) > 2 * Math.max(L.h, prev.h);
+    if (L.segs.length >= 2) {
+      if (region && !bigGap) { region.push(...pend, L); pend = []; }
+      else { closeRegion(); region = [L]; }
+    } else {
+      if (region && !bigGap && pend.length < 2) pend.push(L);
+      else { closeRegion(); blocks.push({ type: "text", text: L.segs[0].text, line: L }); }
+    }
+    prev = L;
+  }
+  closeRegion();
+  // convertir regiones en tablas
+  const out = [];
+  for (const b of blocks) {
+    if (b.type !== "region") { out.push(b); continue; }
+    const multiCount = b.lines.filter(L => L.segs.length >= 2).length;
+    if (multiCount < 2) { for (const L of b.lines) out.push({ type: "text", text: L.segs.map(s => s.text).join("  ") }); continue; }
+    const bounds = columnsFor(b.lines, width);
+    const ncol = bounds.length + 1;
+    let rows = b.lines.map(L => {
+      const r = new Array(ncol).fill("");
+      for (const s of L.segs) { const c = colIndex(bounds, s); r[c] = r[c] ? r[c] + " " + s.text : s.text; }
+      r._line = L; return r;
+    });
+    // quitar columnas vacías
+    const used = []; for (let c = 0; c < ncol; c++) if (rows.some(r => r[c])) used.push(c);
+    rows = rows.map(r => { const n = used.map(c => r[c]); n._line = r._line; return n; });
+    if (opts.merge) {
+      const merged = [];
+      for (const r of rows) {
+        const p = merged[merged.length - 1];
+        const filled = r.filter(Boolean).length;
+        const close = p && (r._line.top - p._line.bottom) < 0.9 * r._line.h;
+        if (p && close && !r[0] && filled <= Math.max(1, Math.floor(r.length / 3)) &&
+            !r.some(v => v && (looksNumeric(v) || looksDate(v)))) {
+          r.forEach((v, c) => { if (v) p[c] = p[c] ? p[c] + " " + v : v; });
+          p._line = { ...p._line, bottom: r._line.bottom };
+        } else merged.push(r);
+      }
+      rows = merged;
+    }
+    out.push({ type: "table", rows });
+  }
+  return out;
+}
+
+/* Corrige confusiones típicas del OCR (l/1, O/0) en columnas numéricas o de códigos */
+function fixOcrColumns(rows) {
+  const nc = Math.max(0, ...rows.map(r => r.length));
+  const swap = (v) => v.replace(/[lI|]/g, "1").replace(/[Oo]/g, "0");
+  for (let c = 0; c < nc; c++) {
+    const vals = rows.map(r => r[c]).filter(Boolean);
+    if (vals.length < 3) continue;
+    if (vals.filter(looksNumeric).length >= 0.6 * vals.length) {
+      for (const r of rows) if (r[c] && !looksNumeric(r[c]) && looksNumeric(swap(r[c]))) r[c] = swap(r[c]);
+      continue;
+    }
+    // columnas de códigos tipo "A101": se elige el largo de prefijo de letras que explica más celdas
+    let bestP = 0, bestN = 0;
+    for (let p = 1; p <= 4; p++) {
+      const n = vals.filter(v => v.length > p && /^[A-Za-z]+$/.test(v.slice(0, p)) && /^\d+$/.test(swap(v.slice(p)))).length;
+      if (n > bestN) { bestN = n; bestP = p; }
+    }
+    if (bestP && bestN >= 0.6 * vals.length) {
+      for (const r of rows) {
+        const v = r[c]; if (!v || v.length <= bestP) continue;
+        const f = v.slice(0, bestP) + swap(v.slice(bestP));
+        if (/^[A-Za-z]+$/.test(v.slice(0, bestP)) && /^\d+$/.test(f.slice(bestP))) r[c] = f;
+      }
+    }
+  }
+}
+
+async function extractTables(file, ui, opts) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const doc = await openPdf(bytes, file.name);
+  const pdfjs = await getPdfjs();
+  const pages = []; let ocrPages = 0;
+  for (let i = 1; i <= doc.numPages; i++) {
+    if (ui.cancelled()) throw new Error("Cancelado");
+    ui.progress((i - 1) / doc.numPages, `Leyendo página ${i} de ${doc.numPages}`);
+    const page = await doc.getPage(i);
+    let { items, width } = await itemsFromPage(page, pdfjs); let isOcr = false;
+    if (items.reduce((n, it) => n + it.text.length, 0) < 20) {
+      await getOcr(ui.status);
+      ui.status(`Página ${i}: sin texto, aplicando OCR…`);
+      const r = await renderPage(page, 300);
+      const res = await ocrBest(despeckle(r.canvas), r.dpi, { blocks: true }, true);
+      let data = res.data;
+      if (res.k) { /* página girada: las coordenadas corresponden a la imagen girada */ }
+      items = itemsFromOcr(data, r.dpi / 72);
+      width = (res.k % 2 ? r.canvas.height : r.canvas.width) / (r.dpi / 72);
+      ocrPages++; isOcr = true;
+    }
+    const lines = buildLines(items, opts.gap);
+    const blocks = blocksFromLines(lines, width, opts);
+    if (isOcr) for (const b of blocks) if (b.type === "table") fixOcrColumns(b.rows);
+    pages.push(blocks);
+  }
+  await (doc.loadingTask ? doc.loadingTask.destroy() : doc.cleanup());
+  // quitar encabezados repetidos
+  if (opts.dedupe) {
+    const isHeader = (r) => r.filter(Boolean).length >= 2 && !r.some(v => v && (looksNumeric(v) || looksDate(v)));
+    const seen = new Set();
+    for (const blocks of pages) for (const b of blocks) {
+      if (b.type !== "table") continue;
+      for (let k = 0; k < Math.min(4, b.rows.length); k++) {
+        const r = b.rows[k]; if (!isHeader(r)) continue;
+        const key = r.join("\u0001");
+        if (seen.has(key) && b.rows.length > 1) { b.rows.splice(k, 1); k--; }
+        else seen.add(key);
+      }
+    }
+  }
+  return { pages, ocrPages };
+}
+
+/* ---------- Conversión de valores ---------- */
+function detectNumFormat(pages) {
+  let es = 0, en = 0;
+  for (const blocks of pages) for (const b of blocks) if (b.type === "table") for (const r of b.rows) for (const v of r) {
+    if (!v) continue;
+    if (/\d\.\d{3},\d/.test(v) || /^[-$(\s]*\d+,\d{1,2}\b/.test(v) || /\d,\d{2}$/.test(v)) es++;
+    if (/\d,\d{3}\.\d/.test(v) || /^[-$(\s]*\d+\.\d{1,2}\b/.test(v) && !/\d\.\d{3}/.test(v)) en++;
+  }
+  return en > es * 1.5 ? "en" : "es";
+}
+function parseNumber(s, fmt) {
+  let t = s.trim(); let neg = false, pct = false;
+  if (/^\(.*\)$/.test(t)) { neg = true; t = t.slice(1, -1).trim(); }
+  if (/^[-−–]/.test(t)) { neg = true; t = t.slice(1).trim(); }
+  if (/[-−]$/.test(t) && t.length > 1) { neg = true; t = t.slice(0, -1).trim(); }
+  t = t.replace(/^(U\$S|US\$|USD|ARS|\$|€)\s*/i, "");
+  if (/^[-−–]/.test(t)) { neg = true; t = t.slice(1).trim(); }
+  if (t.endsWith("%")) { pct = true; t = t.slice(0, -1).trim(); }
+  const re = fmt === "es" ? /^(\d{1,3}(?:\.\d{3})+|\d+)(,\d+)?$/ : /^(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?$/;
+  const m = re.exec(t); if (!m) return null;
+  if (/^0\d/.test(t)) return null;                    // códigos con ceros a la izquierda
+  if (t.replace(/\D/g, "").length > 15) return null;   // números de cuenta largos
+  const dec = m[2] ? m[2].length - 1 : 0;
+  const v = fmt === "es" ? Number(t.replace(/\./g, "").replace(",", ".")) : Number(t.replace(/,/g, ""));
+  if (!isFinite(v)) return null;
+  const thousands = /[.,]\d{3}/.test(m[1]);
+  return { v: (neg ? -v : v) / (pct ? 100 : 1), dec, pct, thousands };
+}
+function parseDate(s, fmt) {
+  const m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2}|\d{4})$/.exec(s.trim());
+  if (!m) return null;
+  let a = +m[1], b = +m[2], y = +m[3];
+  if (m[3].length === 2) y += y < 70 ? 2000 : 1900;
+  let d = a, mo = b;
+  if (fmt === "en" && a <= 12 && b > 12) { d = b; mo = a; }
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = Date.UTC(y, mo - 1, d);
+  if (new Date(dt).getUTCDate() !== d) return null;
+  return (dt - Date.UTC(1899, 11, 30)) / 86400000;
+}
+function typedCell(v, fmt) {
+  if (fmt !== "text") {
+    const d = parseDate(v, fmt);
+    if (d != null) return { t: "n", v: d, z: "dd/mm/yyyy" };
+    const n = parseNumber(v, fmt);
+    if (n) {
+      const decs = n.dec ? "." + "0".repeat(Math.min(n.dec, 6)) : "";
+      const z = n.pct ? "0" + (n.dec ? "." + "0".repeat(n.dec) : "") + "%" : (n.thousands || n.dec ? "#,##0" + decs : "0");
+      return { t: "n", v: n.v, z };
+    }
+  }
+  return { t: "s", v };
+}
+
+/* Filas finales: [{cells:[...], kind:'table'|'text'|'blank', page, table}] */
+function flattenRows(pages, includeText) {
+  const out = []; let tableNo = 0;
+  pages.forEach((blocks, pi) => {
+    let lastKind = null;
+    for (const b of blocks) {
+      if (b.type === "text") {
+        if (!includeText) continue;
+        if (lastKind === "table") out.push({ cells: [], kind: "blank", page: pi });
+        out.push({ cells: [b.text], kind: "text", page: pi });
+        lastKind = "text";
+      } else {
+        tableNo++;
+        if (lastKind) out.push({ cells: [], kind: "blank", page: pi });
+        for (const r of b.rows) out.push({ cells: [...r], kind: "table", page: pi, table: tableNo });
+        lastKind = "table";
+      }
+    }
+  });
+  return out;
+}
+
+async function toXlsx(result, opts) {
+  const XLSX = await getXLSX();
+  const fmt = opts.num === "auto" ? detectNumFormat(result.pages) : opts.num;
+  const rows = flattenRows(result.pages, opts.includeText);
+  const groups = new Map();
+  for (const r of rows) {
+    let key;
+    if (opts.layout === "page") key = "Página " + (r.page + 1);
+    else if (opts.layout === "table") { if (r.kind !== "table") continue; key = "Tabla " + r.table; }
+    else key = "Datos";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  // quitar filas en blanco al principio/final de cada grupo
+  for (const [k, g] of groups) {
+    while (g.length && g[0].kind === "blank") g.shift();
+    while (g.length && g[g.length - 1].kind === "blank") g.pop();
+  }
+  const wb = XLSX.utils.book_new();
+  if (!groups.size || [...groups.values()].every(g => !g.length)) groups.set("Datos", [{ cells: ["No se encontró texto en el PDF."], kind: "text" }]);
+  const previews = [];
+  for (const [name, g] of groups) {
+    if (!g.length) continue;
+    const ws = {}; let maxC = 0; const widths = [];
+    g.forEach((r, R) => {
+      r.cells.forEach((v, C) => {
+        if (v == null || v === "") return;
+        const cell = r.kind === "table" ? typedCell(v, fmt) : { t: "s", v };
+        ws[XLSX.utils.encode_cell({ r: R, c: C })] = cell;
+        if (r.kind === "table") widths[C] = Math.max(widths[C] || 0, Math.min(50, String(v).length));
+        maxC = Math.max(maxC, C);
+      });
+    });
+    ws["!ref"] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(0, g.length - 1), c: maxC } });
+    ws["!cols"] = Array.from({ length: maxC + 1 }, (_, c) => ({ wch: Math.max(8, (widths[c] || 8) + 2) }));
+    XLSX.utils.book_append_sheet(wb, ws, name.slice(0, 31));
+    if (previews.length < 1) previews.push({ name, rows: g.slice(0, 60), fmt });
+  }
+  const out = XLSX.write(wb, { type: "array", bookType: "xlsx", compression: true });
+  return { bytes: new Uint8Array(out), previews, fmt, sheets: wb.SheetNames.length, rows: rows.filter(r => r.kind === "table").length };
+}
+
+function toCsv(result, opts) {
+  const fmt = detectNumFormat(result.pages);
+  const rows = flattenRows(result.pages, opts.includeText).filter(r => r.kind !== "blank");
+  const sep = opts.sep;
+  const maxC = rows.reduce((m, r) => Math.max(m, r.cells.length), 1);
+  const esc = (v) => {
+    v = v == null ? "" : String(v);
+    if (opts.norm && v) { const n = parseNumber(v, fmt); if (n) v = String(+(n.v * (n.pct ? 100 : 1)).toFixed(10)).replace(/\.?0+$/, m => m.includes(".") ? "" : m); }
+    return /["\n\r]/.test(v) || v.includes(sep) || /^\s|\s$/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  };
+  const lines = rows.map(r => { const c = [...r.cells]; while (c.length < maxC && r.kind === "table") c.push(""); return c.map(esc).join(sep); });
+  const text = "﻿" + lines.join("\r\n") + "\r\n";
+  return { bytes: new TextEncoder().encode(text), previews: [{ name: "CSV", rows: rows.slice(0, 60), fmt: "text" }], rows: rows.length };
+}
+
+/* ---------- Interfaz ---------- */
+const TABS = {
+  ocr: { title: "OCR: convertir PDFs escaneados en texto seleccionable", desc: "Elegí uno o más PDFs escaneados. Vas a obtener el mismo PDF, con la misma apariencia, pero con el texto seleccionable y buscable (Ctrl+F)." },
+  compress: { title: "Achicar PDFs pesados para que impriman rápido", desc: "Reconvierte cada página en una imagen optimizada. Ideal para escaneos enormes o PDFs que la impresora tarda mucho en procesar." },
+  xlsx: { title: "PDF a Excel (.xlsx)", desc: "Detecta tablas, columnas y renglones y los pasa a celdas separadas. Los importes y fechas quedan como números y fechas de Excel." },
+  csv: { title: "PDF a CSV", desc: "Pasa los datos a renglones con columnas separadas, listo para importar en Excel, LibreOffice u otros sistemas." },
+};
+let current = "ocr"; let files = []; let busy = false; let cancelFlag = false;
+function fmtSize(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
+function setTab(t) {
+  current = t;
+  document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === t));
+  document.querySelectorAll(".opts").forEach(o => o.classList.toggle("hidden", o.dataset.for !== t));
+  $("#p-title").textContent = TABS[t].title; $("#p-desc").textContent = TABS[t].desc;
+}
+function renderFiles() {
+  $("#files").innerHTML = "";
+  for (const f of files) {
+    const li = document.createElement("li");
+    li.innerHTML = `<span></span><span class="meta">${fmtSize(f.size)}</span>`;
+    li.firstChild.textContent = f.name; $("#files").appendChild(li);
+  }
+  $("#go").disabled = busy || !files.length;
+}
+function addFiles(list) {
+  const pdfs = [...list].filter(f => /\.pdf$/i.test(f.name) || f.type === "application/pdf");
+  if (!pdfs.length) { alert("Elegí archivos .pdf"); return; }
+  files = pdfs; renderFiles();
+}
+function baseName(n) { return n.replace(/\.pdf$/i, ""); }
+function addResult(ok, html, blob, filename, preview) {
+  const d = document.createElement("div"); d.className = "res " + (ok ? "ok" : "err");
+  d.innerHTML = html;
+  if (blob) {
+    const a = document.createElement("a"); a.className = "dl"; a.textContent = "Descargar " + filename;
+    a.href = URL.createObjectURL(blob); a.download = filename; d.appendChild(a);
+  }
+  if (preview) d.appendChild(preview);
+  $("#results").prepend(d);
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function previewTable(p) {
+  const wrap = document.createElement("div"); wrap.className = "preview";
+  const tb = document.createElement("table");
+  for (const r of p.rows) {
+    const tr = document.createElement("tr"); if (r.kind === "text") tr.className = "t";
+    if (r.kind === "blank") { tr.innerHTML = "<td>&nbsp;</td>"; tb.appendChild(tr); continue; }
+    for (const v of r.cells) {
+      const td = document.createElement("td"); td.textContent = v;
+      if (r.kind === "table" && v && (looksNumeric(v) || looksDate(v))) td.className = "n";
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  wrap.appendChild(tb); return wrap;
+}
+
+async function run() {
+  if (busy || !files.length) return;
+  busy = true; cancelFlag = false; $("#go").disabled = true; $("#cancel").classList.remove("hidden");
+  $("#prog").style.display = "block";
+  const mode = current;
+  const ui = {
+    status: (s) => { $("#status").textContent = s; },
+    progress: (f, s) => { $("#bar").style.width = Math.round(f * 100) + "%"; if (s) $("#status").textContent = s; },
+    cancelled: () => cancelFlag,
+  };
+  for (let fi = 0; fi < files.length; fi++) {
+    const f = files[fi];
+    const prefix = files.length > 1 ? `[${fi + 1}/${files.length}] ${f.name}: ` : "";
+    const ui2 = { ...ui, status: (s) => ui.status(prefix + s), progress: (x, s) => ui.progress(x, s ? prefix + s : s) };
+    const t0 = performance.now();
+    try {
+      ui2.progress(0, "Abriendo…");
+      if (mode === "ocr" || mode === "compress") {
+        const r = await processPdfImages(f, mode, ui2);
+        const name = baseName(f.name) + (mode === "ocr" ? "_OCR.pdf" : "_liviano.pdf");
+        const ratio = r.bytes.length / r.inSize;
+        let sizeNote = `${fmtSize(r.inSize)} → ${fmtSize(r.bytes.length)}`;
+        if (mode === "compress") sizeNote += ratio < 1 ? ` (${Math.round((1 - ratio) * 100)}% menos)` : " — el original ya era liviano; conviene usar el original salvo que la impresora igual tarde";
+        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${sizeNote} · ${Math.round((performance.now() - t0) / 1000)} s</div>` +
+          r.notes.map(n => `<div class="meta">${esc(n)}</div>`).join(""), new Blob([r.bytes], { type: "application/pdf" }), name);
+      } else if (mode === "xlsx") {
+        const opts = { gap: +$("#x-gap").value, merge: $("#x-merge").checked, dedupe: $("#x-dedupe").checked };
+        const ext = await extractTables(f, ui2, opts);
+        ui2.status("Armando la planilla…");
+        const r = await toXlsx(ext, { layout: $("#x-layout").value, num: $("#x-num").value, includeText: $("#x-text").checked });
+        const note = `${r.rows} renglones de tabla en ${r.sheets} hoja(s)` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "") +
+          (($("#x-num").value === "auto") ? ` · números detectados como ${r.fmt === "es" ? "1.234,56" : "1,234.56"}` : "");
+        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa (${esc(r.previews[0]?.name || "")}, primeros renglones):</div>`,
+          new Blob([r.bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), baseName(f.name) + ".xlsx",
+          r.previews[0] ? previewTable(r.previews[0]) : null);
+      } else {
+        const opts = { gap: +$("#c-gap").value, merge: $("#c-merge").checked, dedupe: $("#c-dedupe").checked };
+        const ext = await extractTables(f, ui2, opts);
+        const sepv = $("#c-sep").value;
+        const r = toCsv(ext, { sep: sepv === "tab" ? "\t" : sepv, includeText: $("#c-text").checked, norm: $("#c-num").value === "norm" });
+        const note = `${r.rows} renglones` + (ext.ocrPages ? ` · ${ext.ocrPages} página(s) escaneadas leídas con OCR (revisá los números)` : "");
+        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${note}</div><div class="meta">Vista previa:</div>`,
+          new Blob([r.bytes], { type: "text/csv;charset=utf-8" }), baseName(f.name) + ".csv", previewTable(r.previews[0]));
+      }
+    } catch (e) {
+      console.error(e);
+      addResult(false, `<b>${esc(f.name)}</b>: ${esc(e && e.message ? e.message : String(e))}`);
+      if (cancelFlag) break;
+    }
+  }
+  ui.progress(1, cancelFlag ? "Cancelado." : "Listo.");
+  busy = false; $("#cancel").classList.add("hidden"); renderFiles();
+}
+
+document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => { if (!busy) setTab(b.dataset.tab); }));
+const drop = $("#drop");
+drop.addEventListener("click", () => $("#file").click());
+drop.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") $("#file").click(); });
+$("#file").addEventListener("change", e => addFiles(e.target.files));
+drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); addFiles(e.dataTransfer.files); });
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => e.preventDefault());
+$("#go").addEventListener("click", run);
+$("#cancel").addEventListener("click", () => { cancelFlag = true; $("#status").textContent = "Cancelando…"; });
+setTab("ocr");
+if (typeof DecompressionStream === "undefined") alert("Este navegador es muy antiguo. Actualizá Firefox para usar la herramienta.");
+// Para pruebas automáticas
+window.__pdftool = { openPdf, renderPage, itemsFromPage, getPdfjs, processPdfImages, extractTables, toXlsx, toCsv, getOcr, setTab, addFiles, run };
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+*.wasm binary
+*.gz binary
+*.pfb binary
+*.ttf binary
+vendor/** -diff linguist-vendored
+dist/** -diff linguist-generated
