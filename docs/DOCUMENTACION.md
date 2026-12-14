@@ -1,6 +1,6 @@
 # Herramienta PDF local: documentación técnica
 
-**Archivo:** `Herramienta-PDF.html` (6,5 MB, un solo archivo) · **Versión 6**
+**Archivo:** `Herramienta-PDF.html` (6,5 MB, un solo archivo) · **Versión 7**
 **Fecha:** 11/12/2026
 **Navegador:** Firefox de los últimos años (necesita `DecompressionStream`, disponible desde Firefox 113)
 
@@ -16,6 +16,7 @@ La herramienta es **un único archivo HTML autocontenido**. Todo el código de t
 | 2. Achicar para imprimir | Convierte cada página en una imagen JPEG optimizada (100 a 300 ppp, en color o grises). Opcionalmente agrega OCR. |
 | 3. PDF a Excel | Reproduce cada tabla del PDF: mismas filas y columnas, celdas combinadas, bordes (grosor y color), colores de fondo, tipografía, tamaño, negrita/cursiva, color del texto, alineación, ancho de columnas y alto de filas. Importes y fechas quedan como valores reales de Excel. |
 | 4. PDF a CSV | Usa la misma detección de tablas. Separador `;` (o `,` o tabulación), en UTF-8 con BOM para que Excel lo abra bien. |
+| 5. Quitar marca de agua | Saca marcas como «CONFIDENCIAL», «COPIA», logos o sellos de fondo. En PDFs digitales las quita del contenido sin tocar el texto. En escaneados las borra de la imagen conservando texto, tablas y rellenos de color. |
 
 ---
 
@@ -203,3 +204,26 @@ Motivo: en un informe real, la página 1 salía con 8 columnas y la página 2 co
 8. **Signos.** El OCR conserva "+", "=", "/", "&", "%" y "($)", y quitar una marca suelta ya no parte la frase en dos columnas ("Agua + luz + gas" queda en una sola celda).
 
 **Prueba:** un informe de preadjudicación armado con la misma estructura del ejemplo (encabezado en dos niveles, descripciones en varias líneas con "+", 33 renglones en 3 páginas, fila TOTAL y nota al pie). En la versión digital y en la escaneada sale una sola tabla de 6 columnas, con Unitario y Total siempre en la misma columna. Las pruebas anteriores siguen en 100 %.
+
+## 13. Quitar marcas de agua (versión 7)
+
+Nueva pestaña **5. Quitar marca de agua**. Genera `<nombre>_sin_marca.pdf` y muestra la página 1 antes y después.
+
+**PDFs digitales (método automático).** La marca se quita del contenido del PDF y el resto queda idéntico: el texto sigue siendo texto y el archivo no se convierte en imagen. Se considera marca de agua:
+
+1. lo que el programa que creó el PDF declaró como marca: anotaciones `/Watermark`, contenido marcado `/Artifact` con subtipo `Watermark`, o capas llamadas "Watermark" / "Marca de agua";
+2. textos grandes inclinados, semitransparentes o enormes, e imágenes o formularios semitransparentes de gran tamaño, siempre que se repitan en la mayoría de las páginas (o si el PDF tiene una sola página). Así no se borra un título grande que aparece una sola vez.
+
+Si no encuentra nada, lo avisa y sugiere el método «Por imagen».
+
+**PDFs escaneados (o método «Por imagen»).** La marca es parte de la imagen. Cada página se procesa así:
+
+1. Se toma el tono del papel. Todo lo bastante oscuro se considera texto y no se toca.
+2. Se calcula el fondo de cada zona con un "cierre" morfológico en horizontal y en vertical. Los rellenos de las tablas (filas grises, total en amarillo, encabezado azul) son anchos y sobreviven. Los trazos de la marca, inclinados y angostos, no sobreviven.
+3. Cada píxel más oscuro que ese fondo, pero más claro que el texto, se devuelve al color del fondo. Sobre papel queda blanco y sobre una celda pintada recupera el color de la celda.
+4. Opcional: los sellos de color claro (por ejemplo un «PAGADO» rosado) también se borran. El texto de color oscuro, como los importes en rojo, se conserva.
+5. Opcional: se aplica OCR para que la página limpia tenga texto seleccionable.
+
+**Intensidad:** *Suave* sirve para marcas claras y finas, *Normal* para la mayoría y *Fuerte* para marcas más oscuras o de letras gruesas. Donde la marca pasa por encima de una letra, esa parte de la letra puede quedar un poco más oscura, porque ahí no se puede separar la tinta del texto de la de la marca.
+
+**Pruebas:** PDFs digitales con marca diagonal semitransparente, con marca dentro de un formulario y con marca declarada como artefacto. En los tres se quitó en todas las páginas y el texto quedó igual (pdftotext). En PDFs sin marca (tablas, informe, varias páginas) no se tocó nada. En un escaneo con «CONFIDENCIAL» gris en diagonal y sello «PAGADO» rosado sobre dos tablas con encabezado azul, filas alternadas y total en amarillo, la marca y el sello desaparecieron y se conservaron encabezados, rellenos y el texto en rojo. Todas las pestañas siguen sin hacer conexiones de red.

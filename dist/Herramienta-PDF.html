@@ -52,6 +52,7 @@ button.sec{background:#fff;border:1px solid var(--line);border-radius:8px;paddin
 footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 30px}
 .hidden{display:none}
 .badge{display:inline-block;background:var(--acc2);color:var(--acc);border-radius:20px;padding:2px 10px;font-size:12.5px;margin-left:6px}
+.wmprev{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}.wmprev figure{margin:0;flex:1;min-width:200px;border:1px solid #ddd;padding:6px;background:#fff}.wmprev figcaption{font-size:13px;color:#555;margin-bottom:4px}
 </style>
 </head>
 <body>
@@ -65,6 +66,7 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 3
     <button class="tab" role="tab" data-tab="compress" aria-selected="false">2. Achicar PDF para imprimir</button>
     <button class="tab" role="tab" data-tab="xlsx" aria-selected="false">3. PDF a Excel (.xlsx)</button>
     <button class="tab" role="tab" data-tab="csv" aria-selected="false">4. PDF a CSV</button>
+    <button class="tab" role="tab" data-tab="wm" aria-selected="false">5. Quitar marca de agua</button>
   </nav>
 
   <section class="card" id="panel">
@@ -134,6 +136,17 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 3
         <select id="c-gap"><option value="0.45">Estrecha</option><option value="0.7" selected>Normal</option><option value="1.1">Amplia</option></select></label>
     </div>
 
+    <!-- Opciones marca de agua -->
+    <div class="opts" data-for="wm">
+      <label>Método
+        <select id="wm-method"><option value="auto" selected>Automático (recomendado)</option><option value="image">Por imagen (para cualquier marca, incluso en PDFs digitales)</option></select>
+        <span class="hint">Automático: en PDFs digitales quita la marca del contenido y el resto queda igual. En los escaneados, la borra de la imagen.</span></label>
+      <label>Intensidad (para páginas escaneadas o método por imagen)
+        <select id="wm-strength"><option value="0">Suave: marcas claras y finas</option><option value="1" selected>Normal</option><option value="2">Fuerte: marcas más oscuras o de letras gruesas</option></select></label>
+      <label><input type="checkbox" id="wm-color" checked> Borrar también sellos o marcas de color claro (el texto de color oscuro se conserva)</label>
+      <label><input type="checkbox" id="wm-ocr" checked> Mantener el texto seleccionable en páginas escaneadas (aplica OCR)</label>
+    </div>
+
     <div class="row">
       <button class="go" id="go" disabled>Procesar</button>
       <button class="sec hidden" id="cancel">Cancelar</button>
@@ -148,6 +161,7 @@ footer{color:var(--muted);font-size:12.5px;text-align:center;padding:10px 20px 3
       <li><b>OCR:</b> reconoce el texto de cada página escaneada con el motor Tesseract (modelo en español) y lo agrega como capa invisible sobre la imagen original. El PDF se ve igual, pero podés seleccionar, copiar y buscar texto.</li>
       <li><b>Achicar:</b> convierte cada página en una imagen optimizada a la resolución elegida. Las impresoras procesan estos archivos mucho más rápido porque no tienen que interpretar imágenes gigantes, transparencias ni dibujos complejos.</li>
       <li><b>Excel y CSV:</b> detecta las tablas a partir de sus líneas, bordes y fondos de color, y lee la posición, tipografía y color de cada palabra. Con eso arma la misma tabla en Excel: celdas combinadas, anchos de columna, alto de filas, bordes y formato del texto. Las tablas sin líneas se detectan por la alineación de las columnas. Si el PDF es escaneado, primero aplica OCR.</li>
+      <li><b>Marca de agua:</b> en PDFs digitales busca la marca dentro del contenido (lo que el programa marcó como marca de agua, o textos e imágenes grandes, inclinados o transparentes que se repiten en las páginas) y la quita sin tocar el resto. En escaneados calcula el fondo de cada zona (papel, celdas pintadas, encabezados) y devuelve a ese fondo los trazos más claros que el texto.</li>
     </ul>
   </section>
 </main>
@@ -56237,6 +56251,301 @@ async function overlayText(outDoc, outPage, textPdfBytes, box, rot) {
 }
 
 /* ---------- Proceso: OCR y compresión ---------- */
+/* ================== Quitar marcas de agua ==================
+   1) PDFs digitales: la marca se quita del contenido del PDF, sin tocar el resto (el texto sigue siendo texto).
+      Se reconoce como marca de agua:
+        - lo declarado como marca de agua por el programa que generó el PDF (anotaciones /Watermark,
+          contenido marcado /Artifact /Watermark, capas llamadas "Watermark" o "Marca de agua");
+        - textos grandes inclinados o semitransparentes, e imágenes o formularios semitransparentes de gran tamaño,
+          siempre que se repitan en la mayoría de las páginas (o si el PDF tiene una sola página).
+   2) PDFs escaneados: la marca forma parte de la imagen. Se borra por tono y grosor: el texto oscuro no se toca;
+      un cierre morfológico estima el fondo de cada zona (papel, rellenos de celdas, encabezados oscuros) y todo trazo
+      más oscuro que ese fondo pero más claro que el texto se devuelve al color del fondo (opcionalmente también los sellos de color). */
+
+// --- lector de operadores de un content stream ---
+function pdfLex(src) {
+  const toks = []; const n = src.length; let i = 0;
+  const isWs = (c) => c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 0;
+  const isDelim = (c) => c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37;
+  while (i < n) {
+    const c = src[i];
+    if (isWs(c)) { i++; continue; }
+    if (c === 37) { while (i < n && src[i] !== 10 && src[i] !== 13) i++; continue; } // comentario
+    const s = i;
+    if (c === 40) { // (cadena)
+      let depth = 0;
+      for (; i < n; i++) { const d = src[i]; if (d === 92) { i++; continue; } if (d === 40) depth++; else if (d === 41) { depth--; if (depth === 0) { i++; break; } } }
+      toks.push({ t: "str", s, e: i }); continue;
+    }
+    if (c === 60 && src[i + 1] === 60) { toks.push({ t: "<<", s, e: i + 2 }); i += 2; continue; }
+    if (c === 62 && src[i + 1] === 62) { toks.push({ t: ">>", s, e: i + 2 }); i += 2; continue; }
+    if (c === 60) { while (i < n && src[i] !== 62) i++; i++; toks.push({ t: "hex", s, e: i }); continue; }
+    if (c === 91 || c === 93 || c === 123 || c === 125) { toks.push({ t: String.fromCharCode(c), s, e: i + 1 }); i++; continue; }
+    if (c === 47) { i++; while (i < n && !isWs(src[i]) && !isDelim(src[i])) i++; toks.push({ t: "name", s, e: i, v: latin(src, s + 1, i) }); continue; }
+    while (i < n && !isWs(src[i]) && !isDelim(src[i])) i++;
+    if (i === s) { i++; continue; }
+    const w = latin(src, s, i);
+    if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(w)) { toks.push({ t: "num", s, e: i, v: +w }); continue; }
+    toks.push({ t: "op", s, e: i, v: w });
+    if (w === "ID") { // imagen en línea: datos binarios hasta "EI"
+      let j = i + 1;
+      while (j < n - 2 && !(isWs(src[j]) && src[j + 1] === 69 && src[j + 2] === 73 && (j + 3 >= n || isWs(src[j + 3])))) j++;
+      toks.push({ t: "bin", s: i, e: j + 1 }); i = j + 1;
+    }
+  }
+  return toks;
+}
+function latin(a, s, e) { let r = ""; for (let k = s; k < e; k++) r += String.fromCharCode(a[k]); return r; }
+// agrupa los tokens en operaciones: { op, args:[tokens], s, e }
+function pdfOps(src) {
+  const toks = pdfLex(src), ops = []; let args = [], depth = 0, start = -1;
+  for (const t of toks) {
+    if (start < 0) start = t.s;
+    if (t.t === "[" || t.t === "<<") depth++;
+    if (t.t === "]" || t.t === ">>") depth--;
+    if (t.t === "op" && depth <= 0) { ops.push({ op: t.v, args, s: start, e: t.e }); args = []; start = -1; depth = 0; continue; }
+    args.push(t);
+  }
+  return ops;
+}
+function strText(src, t) { // texto aproximado de una cadena (para reconocer la misma marca en varias páginas)
+  if (t.t === "str") return latin(src, t.s + 1, t.e - 1).replace(/\\([nrtbf()\\])/g, "$1");
+  if (t.t === "hex") return latin(src, t.s + 1, t.e - 1).replace(/\s/g, "");
+  return "";
+}
+const mul = (m, n) => [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3], m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]];
+
+/* Analiza un content stream y devuelve los rangos a borrar y sus "claves" para comparar entre páginas */
+function findWatermarkOps(src, res, L, ctx, pageW, depthLevel = 0) {
+  const { PDFName, PDFDict, PDFArray, PDFNumber, PDFString, PDFHexString } = L;
+  const get = (d, k) => { if (!d) return null; const v = d.get(PDFName.of(k)); return v ? ctx.lookup(v) : null; };
+  const resGS = get(res, "ExtGState"), resXO = get(res, "XObject"), resProps = get(res, "Properties");
+  const nameOf = (o) => { if (!o) return ""; if (o instanceof PDFString || o instanceof PDFHexString) return o.decodeText(); return String(o).replace(/^\//, ""); };
+  const isWmOCG = (ocg) => { if (!ocg) return false; const nm = nameOf(get(ocg, "Name")); return /water|marca|agua|filigran/i.test(nm); };
+  const ops = pdfOps(src), cands = [];
+  let ctm = [1, 0, 0, 1, 0, 0], alpha = 1; const stack = [];
+  let tm = [1, 0, 0, 1, 0, 0], fontSize = 12, inBT = false;
+  const mc = []; // pila de contenido marcado: { wm, s }
+  for (let k = 0; k < ops.length; k++) {
+    const o = ops[k], a = o.args, num = (j) => (a[j] && a[j].t === "num" ? a[j].v : 0);
+    switch (o.op) {
+      case "q": stack.push({ ctm, alpha }); break;
+      case "Q": { const st = stack.pop(); if (st) { ctm = st.ctm; alpha = st.alpha; } break; }
+      case "cm": ctm = mul([num(0), num(1), num(2), num(3), num(4), num(5)], ctm); break;
+      case "gs": { const g = resGS && a[0] && a[0].t === "name" ? ctx.lookup(resGS.get(PDFName.of(a[0].v))) : null;
+        const ca = g && get(g, "ca"); if (ca instanceof PDFNumber) alpha = ca.asNumber(); break; }
+      case "BT": inBT = true; tm = [1, 0, 0, 1, 0, 0]; break;
+      case "ET": inBT = false; break;
+      case "Tf": fontSize = num(1) || fontSize; break;
+      case "Tm": tm = [num(0), num(1), num(2), num(3), num(4), num(5)]; break;
+      case "BDC": case "BMC": {
+        const tag = a[0] && a[0].v; let wm = false;
+        if (o.op === "BDC") {
+          const p = a[1];
+          if (p && p.t === "<<") { const txt = latin(src, p.s, a[a.length - 1].e); wm = /\/Subtype\s*\/Watermark/.test(txt) || (tag === "Artifact" && /Watermark/i.test(txt)); }
+          else if (p && p.t === "name" && resProps) { const pd = ctx.lookup(resProps.get(PDFName.of(p.v)));
+            if (pd) { const sub = nameOf(get(pd, "Subtype")); wm = sub === "Watermark" || (tag === "OC" && isWmOCG(pd)); } }
+        }
+        mc.push({ wm, s: o.s }); break;
+      }
+      case "EMC": { const m = mc.pop(); if (m && m.wm && !mc.some(x => x.wm)) cands.push({ s: m.s, e: o.e, key: "mc", strong: true }); break; }
+      case "Tj": case "TJ": case "'": case '"': {
+        if (mc.some(x => x.wm)) break;
+        const m = mul(tm, ctm), size = fontSize * Math.hypot(m[0], m[1]);
+        const ang = Math.abs(Math.atan2(m[1], m[0]) * 180 / Math.PI) % 180;
+        const tilted = ang > 10 && ang < 170 && Math.abs(ang - 90) > 8;
+        const txt = a.filter(t => t.t === "str" || t.t === "hex").map(t => strText(src, t)).join("");
+        if ((tilted && size >= 18) || (alpha < 0.8 && size >= 14) || size >= 60)
+          cands.push({ s: o.s, e: o.e, key: "t:" + txt.slice(0, 40), strong: tilted && size >= 30 && alpha < 0.95 });
+        break;
+      }
+      case "Do": {
+        if (mc.some(x => x.wm) || !resXO || !a[0]) break;
+        const ref = resXO.get(PDFName.of(a[0].v)), xo = ref && ctx.lookup(ref); if (!xo || !xo.dict) break;
+        const sub = nameOf(xo.dict.get(PDFName.of("Subtype")));
+        const big = Math.hypot(ctm[0], ctm[1]) * (sub === "Image" ? 1 : 1) > 0.3 * pageW || sub === "Form";
+        const oc = get(xo.dict, "OC");
+        if (oc && isWmOCG(oc)) { cands.push({ s: o.s, e: o.e, key: "x:" + ref, strong: true }); break; }
+        if (sub === "Image" && alpha < 0.8 && big) { cands.push({ s: o.s, e: o.e, key: "x:" + ref }); break; }
+        if (sub === "Form" && depthLevel < 3) {
+          // un formulario que solo contiene la marca (texto inclinado, transparente, o marcado como Watermark)
+          let inner = null; try { inner = L.decodePDFRawStream(xo).decode(); } catch (e) {}
+          if (!inner) break;
+          const ires = get(xo.dict, "Resources") || res;
+          const sub2 = findWatermarkOps(inner, ires, L, ctx, pageW, depthLevel + 1);
+          const shows = pdfOps(inner).filter(x => /^(Tj|TJ|'|"|Do)$/.test(x.op) || /^(f\*?|F|B\*?|b\*?|S|s)$/.test(x.op)).length;
+          const pieceWm = /Watermark/i.test(String(xo.dict.get(PDFName.of("PieceInfo")) || "")) || /Watermark/i.test(nameOf(get(xo.dict, "Name")));
+          if (pieceWm || (sub2.length && sub2.length >= 0.6 * Math.max(1, shows)) || (alpha < 0.8 && shows))
+            cands.push({ s: o.s, e: o.e, key: "x:" + ref, strong: pieceWm || sub2.some(c => c.strong) });
+        }
+        break;
+      }
+    }
+  }
+  return cands;
+}
+
+async function removeWatermarkVector(bytes, ui) {
+  const L = await getPdfLib(); const { PDFDocument, PDFName, PDFArray } = L;
+  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  const ctx = doc.context, pages = doc.getPages();
+  const perPage = [];
+  for (let i = 0; i < pages.length; i++) {
+    const pg = pages[i], node = pg.node;
+    ui.progress(i / pages.length * 0.5, `Buscando la marca de agua: página ${i + 1} de ${pages.length}`);
+    const contents = node.get(PDFName.of("Contents")); let streams = [];
+    const c = contents && ctx.lookup(contents);
+    if (c instanceof PDFArray) streams = c.asArray().map(r => ctx.lookup(r)); else if (c) streams = [c];
+    let src;
+    try { const parts = streams.map(s => L.decodePDFRawStream(s).decode()); const tot = parts.reduce((n, p) => n + p.length + 1, 0);
+      src = new Uint8Array(tot); let off = 0; for (const p of parts) { src.set(p, off); off += p.length; src[off++] = 10; } }
+    catch (e) { perPage.push({ src: null, cands: [], annots: [] }); continue; }
+    const res = node.Resources ? node.Resources() : null;
+    const cands = findWatermarkOps(src, res, L, ctx, pg.getWidth());
+    // anotaciones de tipo marca de agua
+    const annots = []; const an = node.get(PDFName.of("Annots")); const arr = an && ctx.lookup(an);
+    if (arr instanceof PDFArray) arr.asArray().forEach((r, k) => { const d = ctx.lookup(r); const st = d && d.get(PDFName.of("Subtype")); if (st && String(st) === "/Watermark") annots.push(k); });
+    perPage.push({ src, cands, annots, streams });
+  }
+  // una marca "no declarada" se acepta solo si se repite en la mayoría de las páginas
+  const N = pages.length, freq = {};
+  for (const p of perPage) for (const k of new Set(p.cands.map(c => c.key))) freq[k] = (freq[k] || 0) + 1;
+  let removed = 0, pagesHit = 0;
+  for (let i = 0; i < N; i++) {
+    const p = perPage[i]; if (!p.src) continue;
+    const ok = p.cands.filter(c => c.strong || c.key === "mc" || N === 1 || freq[c.key] >= Math.max(2, 0.5 * N) || (c.key.startsWith("t:") && Object.keys(freq).filter(k => k.startsWith("t:")).length && freq[c.key] >= 2));
+    if (p.annots.length) { const an = pages[i].node.get(PDFName.of("Annots")); const arr = ctx.lookup(an);
+      const keep = arr.asArray().filter((r, k) => !p.annots.includes(k)); pages[i].node.set(PDFName.of("Annots"), ctx.obj(keep)); removed += p.annots.length; }
+    if (!ok.length) { if (p.annots.length) pagesHit++; continue; }
+    ok.sort((a, b) => a.s - b.s);
+    const parts = []; let pos = 0;
+    for (const c of ok) { if (c.s < pos) continue; parts.push(p.src.subarray(pos, c.s)); parts.push(new Uint8Array([32])); pos = c.e; }
+    parts.push(p.src.subarray(pos));
+    const out = new Uint8Array(parts.reduce((n, x) => n + x.length, 0)); let off = 0; for (const x of parts) { out.set(x, off); off += x.length; }
+    const stream = ctx.flateStream(out); const ref = ctx.register(stream);
+    pages[i].node.set(PDFName.of("Contents"), ref);
+    removed += ok.length; pagesHit++;
+  }
+  return { doc, removed, pagesHit, N };
+}
+
+/* --- Marca de agua en la imagen (escaneos) --- */
+// strength: 0 suave, 1 normal, 2 fuerte. color: también borra colores claros (marcas rojas, azules, etc.)
+// filtro deslizante máx/mín (van Herk / Gil-Werman) sobre una línea de la imagen
+function slideLine(a, off, step, n, r, isMax, tmpG, tmpH, out) {
+  const w = 2 * r + 1, f = isMax ? Math.max : Math.min, pad = isMax ? 0 : 255;
+  const v = (k) => (k < 0 || k >= n) ? pad : a[off + k * step];
+  const m = n + 2 * r;
+  for (let s = 0; s < m; s += w) {
+    const e = Math.min(s + w, m);
+    tmpG[s] = v(s - r); for (let k = s + 1; k < e; k++) tmpG[k] = f(tmpG[k - 1], v(k - r));
+    tmpH[e - 1] = v(e - 1 - r); for (let k = e - 2; k >= s; k--) tmpH[k] = f(tmpH[k + 1], v(k - r));
+  }
+  for (let k = 0; k < n; k++) out[k] = f(tmpH[k], tmpG[k + 2 * r]);
+  for (let k = 0; k < n; k++) a[off + k * step] = out[k];
+}
+function morphLine(src, W, H, r, isMax, horiz) {
+  const a = Uint8Array.from(src), L = Math.max(W, H) + 2 * r + 2;
+  const g = new Uint8Array(L), h = new Uint8Array(L), o = new Uint8Array(L);
+  if (horiz) for (let y = 0; y < H; y++) slideLine(a, y * W, 1, W, r, isMax, g, h, o);
+  else for (let x = 0; x < W; x++) slideLine(a, x, W, H, r, isMax, g, h, o);
+  return a;
+}
+// fondo de cada zona: "cierre" con una línea horizontal y otro con una vertical; se queda el más oscuro.
+// Un relleno de celda (ancho) sobrevive al horizontal; un trazo inclinado de la marca no sobrevive a ninguno.
+function lineBackground(ch, W, H, r) {
+  const h = morphLine(morphLine(ch, W, H, r, true, true), W, H, r, false, true);
+  const v = morphLine(morphLine(ch, W, H, r, true, false), W, H, r, false, false);
+  for (let j = 0; j < h.length; j++) if (v[j] < h[j]) h[j] = v[j];
+  return h;
+}
+
+// Limpia la marca de una página escaneada. Idea: la marca es un trazo más claro que el texto y
+// más angosto que los rellenos de la tabla. Un "cierre" morfológico (máx y luego mín) borra los
+// trazos finos y deja el fondo de cada zona (papel, gris de fila, amarillo, azul del encabezado).
+// Todo lo que sea más oscuro que ese fondo sin llegar a ser texto es marca: se devuelve al fondo.
+function cleanWatermarkCanvas(canvas, strength, color, dpi) {
+  strength = Math.max(0, Math.min(2, strength | 0)); dpi = dpi || Math.round(canvas.width / 8.27);
+  const W = canvas.width, H = canvas.height, ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const img = ctx.getImageData(0, 0, W, H), d = img.data, N = W * H;
+  const lum = new Uint8Array(N), sat = new Uint8Array(N);
+  for (let j = 0, i = 0; j < N; j++, i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    lum[j] = (r * 77 + g * 150 + b * 29) >> 8; sat[j] = mx ? Math.round(255 * (mx - mn) / mx) : 0;
+  }
+  const hist = new Uint32Array(256); for (let j = 0; j < N; j++) hist[lum[j]]++;
+  let paper = 255, acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > N * 0.3) { paper = v; break; } }
+  const cut = [0.62, 0.52, 0.42][strength] * paper;      // más oscuro que esto es texto: no se toca
+  const delta = [16, 11, 7][strength];                    // cuánto más oscuro que el fondo tiene que ser
+  const R = Math.max(8, Math.round([0.4, 0.5, 0.6][strength] * dpi));
+  const chR = new Uint8Array(N), chG = new Uint8Array(N), chB = new Uint8Array(N);
+  for (let j = 0, i = 0; j < N; j++, i += 4) { chR[j] = d[i]; chG[j] = d[i + 1]; chB[j] = d[i + 2]; }
+  const bR = lineBackground(chR, W, H, R), bG = lineBackground(chG, W, H, R), bB = lineBackground(chB, W, H, R);
+  const dark = new Uint8Array(N); for (let j = 0; j < N; j++) if (lum[j] < cut) dark[j] = 1;
+  // borde suavizado de las letras: se conserva solo si es claramente más oscuro que la marca
+  const edgeMax = cut + 0.15 * (paper - cut), white = paper > 230 ? 255 : paper;
+  let changed = 0;
+  for (let y = 0, j = 0; y < H; y++) for (let x = 0; x < W; x++, j++) {
+    if (dark[j]) continue;
+    const L0 = lum[j], B = (bR[j] * 77 + bG[j] * 150 + bB[j] * 29) >> 8;
+    const i = j * 4;
+    if (L0 >= B - delta) { if (white === 255 && L0 >= paper - 6 && sat[j] < 25) { d[i] = d[i + 1] = d[i + 2] = 255; } continue; }
+    if (!color && sat[j] > 45) continue;
+    if (L0 < edgeMax) { let near = false;
+      for (let dy = -1; dy <= 1 && !near; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx;
+        if (yy >= 0 && yy < H && xx >= 0 && xx < W && dark[yy * W + xx]) { near = true; break; } }
+      if (near) continue; }
+    if (Math.min(bR[j], bG[j], bB[j]) >= paper - 6) d[i] = d[i + 1] = d[i + 2] = white;
+    else { d[i] = bR[j]; d[i + 1] = bG[j]; d[i + 2] = bB[j]; }
+    changed++;
+  }
+  ctx.putImageData(img, 0, 0);
+  return changed / N;
+}
+
+async function removeWatermark(file, ui) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const method = $("#wm-method").value, strength = +$("#wm-strength").value, color = $("#wm-color").checked, doOcr = $("#wm-ocr").checked;
+  const L = await getPdfLib(); const notes = [];
+  let doc, removed = 0, pagesHit = 0, N;
+  if (method !== "image") {
+    try { ({ doc, removed, pagesHit, N } = await removeWatermarkVector(bytes, ui)); }
+    catch (e) { throw new Error("Este PDF está protegido contra modificaciones o dañado, no se puede editar."); }
+  } else { doc = await L.PDFDocument.load(bytes, { updateMetadata: false }); N = doc.getPageCount(); }
+  if (removed) notes.push(`Se quitaron ${removed} elemento(s) de marca de agua del contenido del PDF en ${pagesHit} página(s). El texto sigue siendo texto.`);
+  // páginas escaneadas (o todas, si se eligió "por imagen"): se limpia la imagen
+  const pdf = await openPdf(bytes, file.name), pdfjs = await getPdfjs();
+  let rasterPages = 0;
+  for (let i = 1; i <= N; i++) {
+    if (ui.cancelled()) throw new Error("Cancelado");
+    const page = await pdf.getPage(i);
+    let scanned = method === "image";
+    if (!scanned) { const { items } = await itemsFromPage(page, pdfjs); scanned = items.reduce((n, it) => n + it.text.length, 0) < 20; }
+    if (!scanned) continue;
+    ui.progress(0.5 + 0.5 * i / N, `Limpiando la imagen: página ${i} de ${N}`);
+    const r = await renderPage(page, doOcr ? 300 : 200);
+    cleanWatermarkCanvas(r.canvas, strength, color, r.dpi);
+    const vp = page.getViewport({ scale: 1 }), pw = vp.width, ph = vp.height;
+    const jpg = await canvasToJpeg(scaleCanvas(r.canvas, Math.min(1, 200 / r.dpi)), 0.85);
+    const p = doc.getPage(i - 1); p.node.delete(L.PDFName.of("Contents")); p.node.delete(L.PDFName.of("CropBox"));
+    p.setRotation(L.degrees(0)); p.setMediaBox(0, 0, pw, ph);
+    const e = await doc.embedJpg(jpg); p.drawImage(e, { x: 0, y: 0, width: pw, height: ph });
+    if (doOcr) { await getOcr(ui.status); const o = await ocrBest(despeckle(cloneCanvas(r.canvas)), r.dpi, { pdf: true }, true);
+      if (o && o.data.pdf && (o.data.text || "").trim()) await overlayText(doc, p, new Uint8Array(o.data.pdf), [0, 0, pw, ph], o.k * 90); }
+    rasterPages++;
+  }
+  if (rasterPages) notes.push(`${rasterPages} página(s) escaneada(s): se borró la marca de la imagen` + (doOcr ? " y se agregó el texto seleccionable (OCR)." : "."));
+  if (!removed && !rasterPages) notes.push("No se encontró una marca de agua en el contenido del PDF. Si igual se ve una, probá con el método «Por imagen».");
+  const out = await doc.save({ useObjectStreams: true });
+  // vista previa: la primera página donde se quitó algo, antes y después
+  let pv = null;
+  try { const first = 1; const a = await renderPage(await pdf.getPage(first), 60);
+    const od = await openPdf(out.slice(), "x.pdf"); const b = await renderPage(await od.getPage(first), 60);
+    pv = { before: a.canvas, after: b.canvas }; await (od.loadingTask ? od.loadingTask.destroy() : od.cleanup()); } catch (e) {}
+  await (pdf.loadingTask ? pdf.loadingTask.destroy() : pdf.cleanup());
+  return { bytes: out, notes, inSize: bytes.length, preview: pv };
+}
+
 async function processPdfImages(file, mode, ui) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const doc = await openPdf(bytes, file.name);
@@ -57812,6 +58121,7 @@ const TABS = {
   ocr: { title: "OCR: convertir PDFs escaneados en texto seleccionable", desc: "Elegí uno o más PDFs escaneados. Vas a obtener el mismo PDF, con la misma apariencia, pero con el texto seleccionable y buscable (Ctrl+F)." },
   compress: { title: "Achicar PDFs pesados para que impriman rápido", desc: "Reconvierte cada página en una imagen optimizada. Ideal para escaneos enormes o PDFs que la impresora tarda mucho en procesar." },
   xlsx: { title: "PDF a Excel (.xlsx)", desc: "Reproduce cada tabla del PDF en Excel: mismas filas y columnas, celdas combinadas, bordes, colores de fondo, tipografía, tamaño, negrita, color del texto y alineación. Los importes y fechas quedan como números y fechas reales." },
+  wm: { title: "Quitar marcas de agua", desc: "Saca las marcas de agua que tapan el contenido (por ejemplo «CONFIDENCIAL», «COPIA», logos o sellos de fondo). En PDFs digitales se quitan del contenido sin tocar el texto. En los escaneados se borran de la imagen." },
   csv: { title: "PDF a CSV", desc: "Pasa los datos a renglones con columnas separadas, listo para importar en Excel, LibreOffice u otros sistemas." },
 };
 let current = "ocr"; let files = []; let busy = false; let cancelFlag = false;
@@ -57873,6 +58183,13 @@ async function run() {
         if (mode === "compress") sizeNote += ratio < 1 ? ` (${Math.round((1 - ratio) * 100)}% menos)` : " — el original ya era liviano; conviene usar el original salvo que la impresora igual tarde";
         addResult(true, `<b>${esc(f.name)}</b><div class="meta">${sizeNote} · ${Math.round((performance.now() - t0) / 1000)} s</div>` +
           r.notes.map(n => `<div class="meta">${esc(n)}</div>`).join(""), new Blob([r.bytes], { type: "application/pdf" }), name);
+      } else if (mode === "wm") {
+        const r = await removeWatermark(f, ui2);
+        let pv = null;
+        if (r.preview) { pv = document.createElement("div"); pv.className = "wmprev";
+          for (const [lab, cv] of [["Antes", r.preview.before], ["Después", r.preview.after]]) { const fig = document.createElement("figure"); const cap = document.createElement("figcaption"); cap.textContent = lab + " (página 1)"; cv.style.maxWidth = "100%"; fig.append(cap, cv); pv.append(fig); } }
+        addResult(true, `<b>${esc(f.name)}</b><div class="meta">${fmtSize(r.inSize)} → ${fmtSize(r.bytes.length)} · ${Math.round((performance.now() - t0) / 1000)} s</div>` +
+          r.notes.map(n => `<div class="meta">${esc(n)}</div>`).join(""), new Blob([r.bytes], { type: "application/pdf" }), baseName(f.name) + "_sin_marca.pdf", pv);
       } else if (mode === "xlsx") {
         const opts = { gap: +$("#x-gap").value, merge: $("#x-merge").checked, dedupe: $("#x-dedupe").checked };
         const ext = await extractTables(f, ui2, opts);
@@ -57917,7 +58234,7 @@ $("#cancel").addEventListener("click", () => { cancelFlag = true; $("#status").t
 setTab("ocr");
 if (typeof DecompressionStream === "undefined") alert("Este navegador es muy antiguo. Actualizá Firefox para usar la herramienta.");
 // Para pruebas automáticas
-window.__pdftool = { detectRules, eraseRules, scaleCanvas, cloneCanvas, despeckle, ocrCanvas, getOcr, extractTables, toXlsx, buildSheetModel, openPdf, renderPage, itemsFromPage, getPdfjs, processPdfImages, extractTables, toXlsx, toCsv, getOcr, setTab, addFiles, run };
+window.__pdftool = { removeWatermark, removeWatermarkVector, cleanWatermarkCanvas, getPdfLib, detectRules, eraseRules, scaleCanvas, cloneCanvas, despeckle, ocrCanvas, getOcr, extractTables, toXlsx, buildSheetModel, openPdf, renderPage, itemsFromPage, getPdfjs, processPdfImages, extractTables, toXlsx, toCsv, getOcr, setTab, addFiles, run };
 </script>
 </body>
 </html>

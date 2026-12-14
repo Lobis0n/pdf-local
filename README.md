@@ -8,6 +8,7 @@ Herramienta en **un único archivo HTML** que funciona **100 % sin conexión** e
 | **Achicar para imprimir** | Reduce PDFs pesados convirtiendo cada página en una imagen optimizada, para que la impresora los procese más rápido. |
 | **PDF a Excel (.xlsx)** | Reproduce las tablas con su formato: celdas combinadas, bordes, fondos, tipografía, colores, alineación, anchos y altos. Importes y fechas quedan como valores reales. |
 | **PDF a CSV** | Exporta las tablas a renglones con columnas separadas (`;`, `,` o tabulación). |
+| **Quitar marca de agua** | Saca marcas como «CONFIDENCIAL» o «COPIA» y sellos de fondo. En PDFs digitales el texto queda intacto; en escaneados se conservan tablas y colores. |
 
 ## Uso
 
